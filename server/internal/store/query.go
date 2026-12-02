@@ -52,19 +52,25 @@ type ItemPage struct {
 }
 type ItemDetail struct {
 	ItemSummary
-	Meta        int32           `json:"meta"`
-	NBT         json.RawMessage `json:"nbt"`
-	NEIOrder    int             `json:"neiOrder"`
-	StackLimit  int32           `json:"stackLimit"`
-	Durability  int32           `json:"durability"`
-	Temperature int32           `json:"temperature"`
-	IsGas       bool            `json:"isGas"`
-	Viscosity   int32           `json:"viscosity"`
-	Luminosity  int32           `json:"luminosity"`
-	Density     int32           `json:"density"`
-	Tooltip     []string        `json:"tooltip"`
-	Ores        []string        `json:"ores"`
-	Domains     []DomainSummary `json:"domains"`
+	RecipeSummary ItemRecipeSummary `json:"recipeSummary"`
+	Meta          int32             `json:"meta"`
+	NBT           json.RawMessage   `json:"nbt"`
+	NEIOrder      int               `json:"neiOrder"`
+	StackLimit    int32             `json:"stackLimit"`
+	Durability    int32             `json:"durability"`
+	Temperature   int32             `json:"temperature"`
+	IsGas         bool              `json:"isGas"`
+	Viscosity     int32             `json:"viscosity"`
+	Luminosity    int32             `json:"luminosity"`
+	Density       int32             `json:"density"`
+	Tooltip       []string          `json:"tooltip"`
+	Ores          []string          `json:"ores"`
+	Domains       []DomainSummary   `json:"domains"`
+}
+
+type ItemRecipeSummary struct {
+	ProduceCount int `json:"produceCount"`
+	UseCount     int `json:"useCount"`
 }
 
 func (s *Store) Meta() (*MetaSummary, error) {
@@ -227,6 +233,13 @@ func (s *Store) GetItem(id, lang string) (*ItemDetail, error) {
 	}
 	v.Domains, err = collect(s.db, `SELECT `+domainColumns+` FROM domain_item_links l JOIN domain_records d
   ON d.domain=l.domain AND d.id=l.record_id WHERE l.item_id=? ORDER BY d.domain, d.name, d.id`, scanDomain, id)
+	if err != nil {
+		return nil, err
+	}
+	err = s.db.QueryRow(`SELECT
+ (SELECT count(*) FROM recipe_edges WHERE entity_id=? AND direction='produce'),
+ (SELECT count(*) FROM recipe_edges WHERE entity_id=? AND direction='use')`, id, id).
+		Scan(&v.RecipeSummary.ProduceCount, &v.RecipeSummary.UseCount)
 	return v, err
 }
 

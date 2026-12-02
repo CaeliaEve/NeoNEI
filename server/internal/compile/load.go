@@ -297,7 +297,15 @@ func (c *loader) domain(v dump.DomainRecord) error {
 	if len(data) == 0 {
 		data = json.RawMessage("null")
 	}
-	if err := c.exec(`INSERT OR IGNORE INTO domain_records VALUES (?,?,?,?,?)`, v.Domain, v.ID, v.Name, v.SearchText, string(data)); err != nil {
+	search := v.SearchText
+	for _, text := range []string{v.Name, v.SearchText} {
+		if store.CJKChars(text) == "" {
+			continue
+		}
+		full, abbr := searchPinyin(formattingCode.ReplaceAllString(text, ""))
+		search += " " + full + " " + abbr
+	}
+	if err := c.exec(`INSERT OR IGNORE INTO domain_records VALUES (?,?,?,?,?)`, v.Domain, v.ID, v.Name, search, string(data)); err != nil {
 		return err
 	}
 	for _, key := range v.LinkedItems {
@@ -310,6 +318,17 @@ func (c *loader) domain(v dump.DomainRecord) error {
 
 var formattingCode = regexp.MustCompile(`§[0-9a-fk-orA-FK-OR]`)
 
+func searchPinyin(text string) (string, string) {
+	syllables := pinyin.LazyPinyin(text, pinyin.NewArgs())
+	var initials strings.Builder
+	for _, s := range syllables {
+		if s != "" {
+			initials.WriteByte(s[0])
+		}
+	}
+	return strings.ToLower(strings.Join(syllables, "")), strings.ToLower(initials.String())
+}
+
 func (c *loader) locale(locale string, v dump.LocaleEntry) error {
 	ids, ok := c.keys[v.Kind]
 	if !ok {
@@ -320,13 +339,7 @@ func (c *loader) locale(locale string, v dump.LocaleEntry) error {
 		return nil
 	}
 	plain := formattingCode.ReplaceAllString(v.Name, "")
-	syllables := pinyin.LazyPinyin(plain, pinyin.NewArgs())
-	var initials strings.Builder
-	for _, s := range syllables {
-		if s != "" {
-			initials.WriteByte(s[0])
-		}
-	}
+	full, abbr := searchPinyin(plain)
 	tooltip := v.Tooltip
 	if tooltip == nil {
 		tooltip = []string{}
@@ -338,7 +351,7 @@ func (c *loader) locale(locale string, v dump.LocaleEntry) error {
 	return c.exec(`INSERT INTO i18n VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(entity_kind,entity_id,locale) DO UPDATE SET
   name=excluded.name, plain_name=excluded.plain_name, tooltip_json=excluded.tooltip_json,
   pinyin_full=excluded.pinyin_full, pinyin_abbr=excluded.pinyin_abbr`,
-		v.Kind, id, locale, v.Name, plain, string(raw), strings.ToLower(strings.Join(syllables, "")), strings.ToLower(initials.String()))
+		v.Kind, id, locale, v.Name, plain, string(raw), full, abbr)
 }
 
 func (c *loader) indexSearch() error {

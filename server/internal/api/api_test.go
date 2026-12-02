@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/CaeliaEve/NeoNEI/server/internal/api"
@@ -60,6 +61,160 @@ type domainPage struct {
 	Domain string `json:"domain"`
 	paging
 	store.DomainPage
+}
+
+func TestP1HTTP(t *testing.T) {
+	f := newFixture(t, func(dir string) {
+		writeLines(t, dir, "categories.jsonl.gz",
+			dump.Category{ID: assembler, Order: 1, Adapter: "gt5u", Catalysts: []string{fluidKey}},
+			dump.Category{ID: "crafting", Order: 2}, dump.Category{ID: "smelting", Order: 3}, dump.Category{ID: "empty", Order: 4})
+		lv, hv := "LV", "HV"
+		input := []dump.RecipeInput{{Kind: "item", Choices: []dump.RecipeChoice{{Key: steelKey}, {Key: steelKey}}}}
+		output := []dump.RecipeOutput{{Kind: "item", Key: plateKey}}
+		low := dump.Recipe{Category: assembler, Order: 20, Adapter: "gt5u", VoltageTier: &lv, Inputs: input,
+			Outputs: []dump.RecipeOutput{{Kind: "item", Key: plateKey}, {Kind: "item", Key: steelKey}, {Kind: "item", Key: steelKey}}}
+		writeLines(t, dir, "recipes.jsonl.gz", low, low,
+			dump.Recipe{Category: assembler, Order: 10, Adapter: "gt5u", VoltageTier: &hv, Inputs: input, Outputs: output},
+			dump.Recipe{Category: "crafting", Adapter: "vanilla_crafting", Inputs: input, Outputs: output},
+			dump.Recipe{Category: "smelting", Adapter: "generic_nei", Inputs: []dump.RecipeInput{{Kind: "fluid", Choices: []dump.RecipeChoice{{Key: fluidKey}}}},
+				Outputs: []dump.RecipeOutput{{Kind: "item", Key: steelKey}}})
+		writeLines(t, dir, "domains/genetics_species.jsonl.gz",
+			dump.DomainRecord{Domain: "genetics_species", ID: "bee:steel", Name: "§a钢锭蜂", LinkedItems: []string{steelKey}},
+			dump.DomainRecord{Domain: "genetics_species", ID: "bee:flower", Name: "Flower", SearchText: "温暖 潮湿", LinkedItems: []string{plateKey}})
+	})
+	itemRecipes := itemsPath + "/" + f.steel + "/recipes"
+	categoryRecipes := "/api/v1/categories/" + assembler + "/recipes"
+
+	t.Run("domain inventory sorted with counts", func(t *testing.T) {
+		got := getJSON[struct {
+			Domains []store.DomainCount `json:"domains"`
+		}](t, f, "/api/v1/domains")
+		want := []store.DomainCount{{Domain: "genetics_species", Count: 2}, {Domain: "gt_materials", Count: 2}}
+		if !slices.Equal(got.Domains, want) {
+			t.Fatalf("domains: %+v, want %+v", got.Domains, want)
+		}
+	})
+	t.Run("recipe summary distinct in each direction", func(t *testing.T) {
+		for _, tc := range []struct {
+			id           string
+			produce, use int
+		}{{f.steel, 2, 3}, {f.plate, 3, 0}, {f.fluid, 0, 1}} {
+			got := getJSON[store.ItemDetail](t, f, itemsPath+"/"+tc.id+"?lang=zh_CN")
+			if got.RecipeSummary != (store.ItemRecipeSummary{ProduceCount: tc.produce, UseCount: tc.use}) {
+				t.Fatalf("%s: %+v", tc.id, got.RecipeSummary)
+			}
+			wire := getJSON[map[string]json.RawMessage](t, f, itemsPath+"/"+tc.id)
+			if len(wire["recipeSummary"]) == 0 {
+				t.Fatal("missing recipeSummary field")
+			}
+		}
+	})
+	t.Run("item recipe filters and facets", func(t *testing.T) {
+		for _, tc := range []struct {
+			query         string
+			total, facets int
+		}{
+			{"", 4, 3}, {"adapter=gt5u", 2, 1}, {"voltageTier=LV", 1, 1}, {"voltageTier=HV", 1, 1},
+			{"adapter=gt5u&voltageTier=LV&direction=use", 1, 1},
+			{"adapter=gt5u&voltageTier=LV&direction=produce", 1, 1},
+			{"direction=use&category=" + assembler, 2, 2},
+			{"adapter=gt5u&category=crafting", 0, 1}, {"adapter=unknown", 0, 0},
+			{"adapter=GT5U", 0, 0}, {"adapter=vanilla_crafting&voltageTier=LV", 0, 0},
+			{"adapter=&voltageTier=", 4, 3},
+		} {
+			t.Run(tc.query, func(t *testing.T) {
+				got := getJSON[recipesPage](t, f, itemRecipes+"?"+tc.query)
+				if got.Total != tc.total || len(got.Recipes) != tc.total || len(got.Categories) != tc.facets || got.Recipes == nil || got.Entities == nil {
+					t.Fatalf("filters: %+v", got)
+				}
+				if tc.query == "adapter=gt5u" && got.Categories[0].RecipeCount != 2 {
+					t.Fatalf("filtered facet count: %+v", got.Categories)
+				}
+			})
+		}
+		got := getJSON[recipesPage](t, f, itemRecipes+"?adapter=gt5u&page=2&limit=1&lang=zh_CN")
+		if got.Total != 2 || got.Page != 2 || got.Limit != 1 || len(got.Recipes) != 1 || got.Recipes[0].Order != 20 ||
+			got.Categories[0].Name != "组装机" || got.Entities[f.steel].PlainName != "钢锭" {
+			t.Fatalf("filtered pagination and locale: %+v", got)
+		}
+	})
+	t.Run("category recipes pagination locale and filters", func(t *testing.T) {
+		type categoryPage struct {
+			paging
+			store.CategoryRecipesPage
+		}
+		for _, tc := range []struct {
+			query         string
+			total, length int
+		}{
+			{"", 2, 2}, {"voltageTier=LV", 1, 1}, {"voltageTier=MV", 0, 0},
+			{"adapter=gt5u&voltageTier=HV", 1, 1}, {"adapter=generic_nei", 0, 0},
+			{"page=2&limit=1", 2, 1}, {"page=3&limit=1", 2, 0},
+		} {
+			got := getJSON[categoryPage](t, f, categoryRecipes+"?lang=zh_CN&"+tc.query)
+			if got.Total != tc.total || len(got.Recipes) != tc.length || got.Recipes == nil || got.Entities == nil ||
+				got.Category.Name != "组装机" || got.Category.RecipeCount != 2 || got.Entities[f.fluid].ID != f.fluid {
+				t.Fatalf("%s: %+v", tc.query, got)
+			}
+			if tc.length > 0 && got.Entities[f.steel].PlainName != "钢锭" {
+				t.Fatalf("localized entities: %+v", got.Entities)
+			}
+		}
+		got := getJSON[categoryPage](t, f, categoryRecipes)
+		if got.Page != 1 || got.Limit != 20 || got.Recipes[0].Order != 10 || got.Recipes[1].Order != 20 {
+			t.Fatalf("defaults/order: %+v", got)
+		}
+		empty := getJSON[categoryPage](t, f, "/api/v1/categories/empty/recipes")
+		if empty.Total != 0 || empty.Recipes == nil || empty.Entities == nil || empty.Category.ID != "empty" {
+			t.Fatalf("empty category: %+v", empty)
+		}
+	})
+	t.Run("domain pinyin initials and literal substring", func(t *testing.T) {
+		path := "/api/v1/domains/genetics_species"
+		for _, tc := range []struct{ query, id string }{
+			{"钢锭", "bee:steel"}, {"GANGDINGFENG", "bee:steel"}, {"gdf", "bee:steel"}, {"BEE:STEEL", "bee:steel"},
+			{"WENNUAN", "bee:flower"}, {"wncs", "bee:flower"}, {"fLoWeR", "bee:flower"},
+		} {
+			got := getJSON[domainPage](t, f, path+"?q="+url.QueryEscape(tc.query))
+			if got.Total != 1 || len(got.Records) != 1 || got.Records[0].ID != tc.id {
+				t.Errorf("%s: %+v", tc.query, got)
+			}
+		}
+		for _, query := range []string{"q=GDF&item=" + f.plate, "q=%25", "q=_", "q=notfound"} {
+			got := getJSON[domainPage](t, f, path+"?"+query)
+			if got.Total != 0 || got.Records == nil || len(got.Records) != 0 {
+				t.Fatalf("%s: %+v", query, got)
+			}
+		}
+		got := getJSON[domainPage](t, f, path+"?q=GDF&item="+f.steel+"&page=2&limit=1")
+		if got.Total != 1 || got.Page != 2 || got.Limit != 1 || len(got.Records) != 0 {
+			t.Fatalf("pagination: %+v", got)
+		}
+	})
+	t.Run("validation and unknown categories", func(t *testing.T) {
+		for _, path := range []string{itemRecipes, categoryRecipes} {
+			for _, query := range []string{"voltageTier=lv", "voltageTier=invalid", "adapter=gt%205u", "adapter=%09gt5u", "adapter=gt%E3%80%805u", "page=0", "limit=101"} {
+				f.expectError(t, http.MethodGet, path+"?"+query, http.StatusBadRequest, "invalid_query")
+			}
+			for _, tier := range []string{"ULV", "LV", "MV", "HV", "EV", "IV", "LuV", "ZPM", "UV", "UHV", "UEV", "UIV", "UMV", "UXV", "MAX"} {
+				getJSON[map[string]any](t, f, path+"?voltageTier="+tier)
+			}
+		}
+		f.expectError(t, http.MethodGet, "/api/v1/categories/missing/recipes?voltageTier=LV", http.StatusNotFound, "not_found")
+		f.expectError(t, http.MethodGet, itemsPath+"/missing/recipes?adapter=gt5u", http.StatusNotFound, "not_found")
+	})
+}
+
+func TestEmptyDomainInventory(t *testing.T) {
+	f := newFixture(t, func(dir string) {
+		check(t, os.Remove(filepath.Join(dir, "domains", "gt_materials.jsonl.gz")))
+	})
+	got := getJSON[struct {
+		Domains []store.DomainCount `json:"domains"`
+	}](t, f, "/api/v1/domains")
+	if got.Domains == nil || len(got.Domains) != 0 {
+		t.Fatalf("empty domains: %+v", got)
+	}
 }
 
 func TestCatalogHTTP(t *testing.T) {
@@ -289,7 +444,7 @@ func (f fixture) checkJSON(t *testing.T, res *http.Response, body []byte, status
 	}
 }
 
-func newFixture(t *testing.T) fixture {
+func newFixture(t *testing.T, customize ...func(string)) fixture {
 	t.Helper()
 	root := t.TempDir()
 	dir := filepath.Join(root, "dump")
@@ -320,6 +475,9 @@ func newFixture(t *testing.T) fixture {
 		dump.DomainRecord{Domain: "gt_materials", ID: "Steel", Name: "Steel", SearchText: "钢 Fe", LinkedItems: []string{steelKey}, Data: json.RawMessage(`{"tier":1}`)},
 		dump.DomainRecord{Domain: "gt_materials", ID: "Plate", Name: "Plate", LinkedItems: []string{plateKey}})
 	writeIcon(t, filepath.Join(dir, "icons.tar"))
+	for _, change := range customize {
+		change(dir)
+	}
 
 	catalog := filepath.Join(root, "catalog")
 	result := must(compile.Compile(compile.Options{DumpDir: dir, OutDir: catalog}))(t)

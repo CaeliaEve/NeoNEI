@@ -83,15 +83,37 @@ func (s *Store) GetRecipe(id, lang string) (*RecipeDetail, error) {
 	return &RecipeDetail{RecipeSummary: r, Category: c, Entities: entities}, err
 }
 
-func (s *Store) ItemRecipes(id, direction, category, lang string, page, limit int) (*ItemRecipesPage, error) {
+type RecipeFilters struct {
+	Adapter, VoltageTier string
+}
+
+func (f RecipeFilters) sql(alias string) (string, []any) {
+	var where string
+	var args []any
+	if f.Adapter != "" {
+		where += ` AND ` + alias + `.adapter=:adapter`
+		args = append(args, sql.Named("adapter", f.Adapter))
+	}
+	if f.VoltageTier != "" {
+		where += ` AND ` + alias + `.voltage_tier=:tier`
+		args = append(args, sql.Named("tier", f.VoltageTier))
+	}
+	return where, args
+}
+
+func (s *Store) ItemRecipes(id, direction, category, lang string, page, limit int, filters RecipeFilters) (*ItemRecipesPage, error) {
 	args := []any{sql.Named("id", id)}
 	match := ` FROM recipe_edges WHERE entity_id=:id`
 	if direction != "" {
 		match += ` AND direction=:direction`
 		args = append(args, sql.Named("direction", direction))
 	}
+	if where, filterArgs := filters.sql("r"); where != "" {
+		match += ` AND EXISTS (SELECT 1 FROM recipes r WHERE r.id=recipe_edges.recipe_id` + where + `)`
+		args = append(args, filterArgs...)
+	}
 	p := new(ItemRecipesPage)
-	// Facets show counts for the entire direction, even when one category is selected.
+	// Facets include direction/adapter/tier, before selecting one category.
 	var err error
 	p.Categories, err = collect(s.db, `WITH hits AS (SELECT category_id, count(DISTINCT recipe_id) AS n `+match+` GROUP BY category_id)
   SELECT `+categoryColumns+`hits.n FROM hits JOIN categories c ON c.id=hits.category_id`+
@@ -121,6 +143,54 @@ func (s *Store) ItemRecipes(id, direction, category, lang string, page, limit in
 	}
 	p.Entities, err = s.hydrate(refs, lang)
 	return p, err
+}
+
+type CategoryRecipesPage struct {
+	Category CategorySummary        `json:"category"`
+	Recipes  []RecipeSummary        `json:"recipes"`
+	Total    int                    `json:"total"`
+	Entities map[string]ItemSummary `json:"entities"`
+}
+
+func (s *Store) CategoryRecipes(id, lang string, filters RecipeFilters, page, limit int) (*CategoryRecipesPage, error) {
+	p := new(CategoryRecipesPage)
+	var err error
+	p.Category, err = scanCategory(s.db.QueryRow(`SELECT `+categoryColumns+`c.recipe_count FROM categories c`+
+		localeJoin(`'category'`, `c.id`)+` WHERE c.id=:id`, append(s.localeArgs(lang), sql.Named("id", id))...))
+	if err != nil {
+		return nil, notFound(err)
+	}
+	where, args := filters.sql("r")
+	from := ` FROM recipes r WHERE r.category_id=:id` + where
+	args = append(args, sql.Named("id", id))
+	if err = s.db.QueryRow(`SELECT count(*)`+from, args...).Scan(&p.Total); err != nil {
+		return nil, err
+	}
+	p.Recipes, err = collect(s.db, `SELECT r.id,r.payload_json`+from+
+		` ORDER BY r.order_idx,r.id LIMIT :limit OFFSET :offset`, scanRecipe, append(args, pagination(page, limit)...)...)
+	if err != nil {
+		return nil, err
+	}
+	refs := make(map[string]string)
+	catalystRefs(refs, p.Category)
+	for _, recipe := range p.Recipes {
+		recipeRefs(refs, recipe)
+	}
+	p.Entities, err = s.hydrate(refs, lang)
+	return p, err
+}
+
+type DomainCount struct {
+	Domain string `json:"domain"`
+	Count  int    `json:"count"`
+}
+
+func (s *Store) ListDomains() ([]DomainCount, error) {
+	return collect(s.db, `SELECT domain,count(*) FROM domain_records GROUP BY domain ORDER BY domain`,
+		func(row scanner) (v DomainCount, err error) {
+			err = row.Scan(&v.Domain, &v.Count)
+			return
+		})
 }
 
 func recipeRefs(refs map[string]string, r RecipeSummary) {

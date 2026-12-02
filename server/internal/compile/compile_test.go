@@ -113,7 +113,7 @@ func TestCompileCatalog(t *testing.T) {
 			!slices.Equal(cats[0].Catalysts, []string{machine}) || cats[1].Name != cats[1].ID || cats[2].Adapter != "generic" {
 			t.Fatalf("categories: %+v", cats)
 		}
-		p := must(c.ItemRecipes(steel, "use", assembler, "zh_CN", 1, 1))(t)
+		p := must(c.ItemRecipes(steel, "use", assembler, "zh_CN", 1, 1, store.RecipeFilters{}))(t)
 		if p.Total != 1 || len(p.Recipes) != 1 || len(p.Categories) != 2 || p.Categories[0].RecipeCount != 1 || p.Categories[1].RecipeCount != 1 {
 			t.Fatalf("used by category: %+v", p)
 		}
@@ -131,15 +131,15 @@ func TestCompileCatalog(t *testing.T) {
 		if detail.Category.ID != assembler || detail.Entities[steel].PlainName != "钢锭" || detail.Entities[machine].Name != "Assembler" {
 			t.Fatalf("recipe detail: %+v", detail)
 		}
-		p = must(c.ItemRecipes(steel, "produce", "", "en_US", 1, 10))(t)
+		p = must(c.ItemRecipes(steel, "produce", "", "en_US", 1, 10, store.RecipeFilters{}))(t)
 		if p.Total != 1 || p.Recipes[0].Adapter != "generic" || p.Entities[fluid].ID != fluid {
 			t.Fatalf("produces steel: %+v", p)
 		}
-		p = must(c.ItemRecipes(plate, "produce", "", "en_US", 2, 1))(t)
+		p = must(c.ItemRecipes(plate, "produce", "", "en_US", 2, 1, store.RecipeFilters{}))(t)
 		if p.Total != 2 || len(p.Recipes) != 1 || p.Recipes[0].Adapter != "vanilla" || p.Recipes[0].Grid.Cells[1] != nil {
 			t.Fatalf("produces plate: %+v", p)
 		}
-		p = must(c.ItemRecipes(container, "produce", "", "en_US", 1, 10))(t)
+		p = must(c.ItemRecipes(container, "produce", "", "en_US", 1, 10, store.RecipeFilters{}))(t)
 		if p.Total != 1 || p.Recipes[0].ID != r.ID {
 			t.Fatalf("returns container: %+v", p)
 		}
@@ -220,10 +220,109 @@ func TestCompileCatalog(t *testing.T) {
 		if v := must(c.GetItem(steel, "zh_CN"))(t); v.PlainName != "钢锭" {
 			t.Fatalf("previous open snapshot: %+v", v)
 		}
-		p := must(newer.ItemRecipes(steel, "use", assembler, "en_US", 1, 1))(t)
-		old := must(c.ItemRecipes(steel, "use", assembler, "en_US", 1, 1))(t)
+		p := must(newer.ItemRecipes(steel, "use", assembler, "en_US", 1, 1, store.RecipeFilters{}))(t)
+		old := must(c.ItemRecipes(steel, "use", assembler, "en_US", 1, 1, store.RecipeFilters{}))(t)
 		if p.Recipes[0].ID != old.Recipes[0].ID {
 			t.Fatal("recipe ID changed across snapshots")
+		}
+	})
+}
+
+func TestP1CatalogQueries(t *testing.T) {
+	opts := fixture(t)
+	writeLines(t, opts.DumpDir, "domains/genetics_species.jsonl.gz",
+		dump.DomainRecord{Domain: "genetics_species", ID: "bee:steel", Name: "§a钢锭蜂", LinkedItems: []string{steelKey, steelKey}},
+		dump.DomainRecord{Domain: "genetics_species", ID: "bee:steel", Name: "Duplicate ignored"},
+		dump.DomainRecord{Domain: "genetics_species", ID: "bee:flower", Name: "Flower", SearchText: "温暖 潮湿", LinkedItems: []string{plateKey}})
+	must(compile.Compile(opts))(t)
+	c := must(store.OpenCatalog(opts.OutDir))(t)
+	defer c.Close()
+	steel, plate := entityID("i_", steelKey), entityID("i_", plateKey)
+	t.Run("domain counts deduplicate and sort", func(t *testing.T) {
+		got := must(c.ListDomains())(t)
+		want := []store.DomainCount{{Domain: "genetics_species", Count: 2}, {Domain: "gt_circuits", Count: 1}, {Domain: "gt_materials", Count: 1}}
+		if !slices.Equal(got, want) {
+			t.Fatalf("counts: %+v", got)
+		}
+	})
+	t.Run("domain pinyin from name and search text", func(t *testing.T) {
+		for _, tc := range []struct{ q, id string }{
+			{"gangdingfeng", "bee:steel"}, {"GDF", "bee:steel"}, {"钢锭", "bee:steel"}, {"BEE:STEEL", "bee:steel"},
+			{"WENNUAN", "bee:flower"}, {"wncs", "bee:flower"}, {"fLoWeR", "bee:flower"},
+		} {
+			got := must(c.ListDomain("genetics_species", tc.q, "", "zh_CN", 1, 10))(t)
+			if got.Total != 1 || len(got.Records) != 1 || got.Records[0].ID != tc.id {
+				t.Errorf("%s: %+v", tc.q, got)
+			}
+		}
+		for _, q := range []string{"%", "_", "' OR 1=1 --"} {
+			got := must(c.ListDomain("genetics_species", q, "", "", 1, 10))(t)
+			if got.Total != 0 {
+				t.Errorf("literal %s: %+v", q, got)
+			}
+		}
+		got := must(c.ListDomain("genetics_species", "gdf", plate, "", 1, 10))(t)
+		if got.Total != 0 {
+			t.Fatalf("combined item filter: %+v", got)
+		}
+		got = must(c.ListDomain("genetics_species", "gdf", steel, "", 2, 1))(t)
+		if got.Total != 1 || got.Records == nil || len(got.Records) != 0 {
+			t.Fatalf("pagination: %+v", got)
+		}
+	})
+	t.Run("summary counts duplicate choices and returned containers once", func(t *testing.T) {
+		for _, tc := range []struct {
+			key, prefix  string
+			produce, use int
+		}{
+			{steelKey, "i_", 1, 2}, {plateKey, "i_", 2, 0}, {machineKey, "i_", 0, 0},
+			{containerKey, "i_", 1, 0}, {fluidKey, "f_", 0, 2},
+		} {
+			got := must(c.GetItem(entityID(tc.prefix, tc.key), "zh_CN"))(t)
+			if got.RecipeSummary != (store.ItemRecipeSummary{ProduceCount: tc.produce, UseCount: tc.use}) {
+				t.Errorf("%s: %+v", tc.key, got.RecipeSummary)
+			}
+		}
+	})
+	t.Run("item filters and facets", func(t *testing.T) {
+		for _, tc := range []struct {
+			filter        store.RecipeFilters
+			total, facets int
+		}{
+			{store.RecipeFilters{}, 3, 3}, {store.RecipeFilters{Adapter: "gt5u"}, 1, 1},
+			{store.RecipeFilters{VoltageTier: "LV"}, 1, 1}, {store.RecipeFilters{Adapter: "gt5u", VoltageTier: "LV"}, 1, 1},
+			{store.RecipeFilters{Adapter: "generic", VoltageTier: "LV"}, 0, 0},
+			{store.RecipeFilters{Adapter: "absent"}, 0, 0}, {store.RecipeFilters{VoltageTier: "HV"}, 0, 0},
+		} {
+			got := must(c.ItemRecipes(steel, "", "", "zh_CN", 1, 10, tc.filter))(t)
+			if got.Total != tc.total || len(got.Recipes) != tc.total || len(got.Categories) != tc.facets || got.Recipes == nil || got.Entities == nil {
+				t.Errorf("%+v: %+v", tc.filter, got)
+			}
+		}
+		got := must(c.ItemRecipes(steel, "use", "crafting", "", 1, 10, store.RecipeFilters{Adapter: "gt5u"}))(t)
+		if got.Total != 0 || len(got.Categories) != 1 || got.Categories[0].RecipeCount != 1 {
+			t.Fatalf("facet filters: %+v", got)
+		}
+		got = must(c.ItemRecipes(steel, "use", assembler, "", 2, 1, store.RecipeFilters{VoltageTier: "LV"}))(t)
+		if got.Total != 1 || len(got.Recipes) != 0 {
+			t.Fatalf("filtered pagination: %+v", got)
+		}
+	})
+	t.Run("category recipes hydrate and localize", func(t *testing.T) {
+		got := must(c.CategoryRecipes(assembler, "zh_CN", store.RecipeFilters{VoltageTier: "LV"}, 1, 10))(t)
+		if got.Total != 1 || len(got.Recipes) != 1 || got.Category.Name != "组装机" || got.Category.RecipeCount != 1 ||
+			got.Entities[steel].PlainName != "钢锭" || got.Entities[entityID("i_", machineKey)].Name != "Assembler" ||
+			got.Entities[entityID("i_", containerKey)].ID == "" || got.Entities[missing].ID == "" {
+			t.Fatalf("category recipes: %+v", got)
+		}
+		for _, filters := range []store.RecipeFilters{{VoltageTier: "HV"}, {Adapter: "generic"}} {
+			empty := must(c.CategoryRecipes(assembler, "zh_CN", filters, 1, 10))(t)
+			if empty.Total != 0 || empty.Recipes == nil || len(empty.Recipes) != 0 || empty.Category.RecipeCount != 1 {
+				t.Fatalf("empty: %+v", empty)
+			}
+		}
+		if _, err := c.CategoryRecipes("absent", "", store.RecipeFilters{}, 1, 10); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("missing category: %v", err)
 		}
 	})
 }

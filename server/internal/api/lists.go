@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
+	"unicode"
 
 	"github.com/CaeliaEve/NeoNEI/server/internal/store"
 )
@@ -80,8 +82,13 @@ func (h *catalogAPI) itemRecipes(w http.ResponseWriter, r *http.Request, q url.V
 		h.invalid(w, "direction must be produce, use, or empty.")
 		return
 	}
+	filters, err := parseRecipeFilters(q)
+	if err != nil {
+		h.invalid(w, err.Error())
+		return
+	}
 	id, lang := r.PathValue("id"), q.Get("lang")
-	data, err := h.store.ItemRecipes(id, direction, q.Get("category"), lang, p.Page, p.Limit)
+	data, err := h.store.ItemRecipes(id, direction, q.Get("category"), lang, p.Page, p.Limit, filters)
 	if err == nil && data.Total == 0 && len(data.Categories) == 0 {
 		// An empty page can represent either an existing entity or an unknown ID.
 		_, err = h.store.GetItem(id, lang)
@@ -89,6 +96,38 @@ func (h *catalogAPI) itemRecipes(w http.ResponseWriter, r *http.Request, q url.V
 	h.writeJSON(w, r, struct {
 		paging
 		*store.ItemRecipesPage
+	}{p, data}, err)
+}
+
+func parseRecipeFilters(q url.Values) (store.RecipeFilters, error) {
+	f := store.RecipeFilters{Adapter: q.Get("adapter"), VoltageTier: q.Get("voltageTier")}
+	// Empty filters mean all. Adapter IDs are extensible, but whitespace is not an ID.
+	if strings.IndexFunc(f.Adapter, unicode.IsSpace) >= 0 {
+		return f, errors.New("adapter must be an ID without whitespace, or empty")
+	}
+	switch f.VoltageTier {
+	case "", "ULV", "LV", "MV", "HV", "EV", "IV", "LuV", "ZPM", "UV", "UHV", "UEV", "UIV", "UMV", "UXV", "MAX":
+		return f, nil
+	default:
+		return f, errors.New("voltageTier must be a GregTech tier (ULV through MAX), or empty")
+	}
+}
+
+func (h *catalogAPI) categoryRecipes(w http.ResponseWriter, r *http.Request, q url.Values) {
+	p, err := parsePaging(q, 20, 100)
+	if err != nil {
+		h.invalid(w, err.Error())
+		return
+	}
+	filters, err := parseRecipeFilters(q)
+	if err != nil {
+		h.invalid(w, err.Error())
+		return
+	}
+	data, err := h.store.CategoryRecipes(r.PathValue("id"), q.Get("lang"), filters, p.Page, p.Limit)
+	h.writeJSON(w, r, struct {
+		paging
+		*store.CategoryRecipesPage
 	}{p, data}, err)
 }
 

@@ -48,6 +48,8 @@ func NewHandler(st *store.Store) http.Handler {
 	get("/api/v1/items/{id}/recipes", h.itemRecipes)
 	get("/api/v1/recipes/{id}", h.recipe)
 	get("/api/v1/categories", h.categories)
+	get("/api/v1/categories/{id}/recipes", h.categoryRecipes)
+	get("/api/v1/domains", h.domains)
 	get("/api/v1/domains/{domain}", h.domain)
 	get("/api/v1/domains/{domain}/{id}", h.domainRecord)
 	get("/assets/atlases/{file}", h.atlas)
@@ -99,6 +101,13 @@ func (h *catalogAPI) categories(w http.ResponseWriter, r *http.Request, q url.Va
 func (h *catalogAPI) domainRecord(w http.ResponseWriter, r *http.Request, q url.Values) {
 	data, err := h.store.GetDomainRecord(r.PathValue("domain"), r.PathValue("id"), q.Get("lang"))
 	h.writeJSON(w, r, data, err)
+}
+
+func (h *catalogAPI) domains(w http.ResponseWriter, r *http.Request, _ url.Values) {
+	data, err := h.store.ListDomains()
+	h.writeJSON(w, r, struct {
+		Domains []store.DomainCount `json:"domains"`
+	}{data}, err)
 }
 
 var atlasName = regexp.MustCompile(`^atlas-\d{3,}\.png$`)
