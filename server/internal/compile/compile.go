@@ -1,0 +1,165 @@
+// Package compile builds and publishes immutable NeoNEI catalogs.
+package compile
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+
+	"github.com/CaeliaEve/NeoNEI/server/internal/dump"
+	"github.com/CaeliaEve/NeoNEI/server/internal/store"
+)
+
+type Options struct {
+	DumpDir      string
+	LocaleInputs []string
+	IconsInput   string
+	OutDir       string
+}
+type Result struct {
+	CatalogID   string
+	SnapshotDir string
+	Counts      dump.Counts
+	Locales     []string
+	AtlasCount  int
+}
+
+func Compile(opts Options) (*Result, error) {
+	for _, path := range append([]string{opts.DumpDir, opts.OutDir}, opts.LocaleInputs...) {
+		if err := dump.CheckPath(path); err != nil {
+			return nil, err
+		}
+	}
+	icons := opts.IconsInput
+	if icons == "" {
+		icons = filepath.Join(opts.DumpDir, "icons.tar")
+	}
+	if err := dump.CheckPath(icons); err != nil {
+		return nil, err
+	}
+	m, err := dump.ReadManifest(opts.DumpDir)
+	if err != nil {
+		return nil, err
+	}
+	base := m.DumpID
+	if base == "" {
+		base = "catalog"
+	}
+	root := filepath.Join(opts.OutDir, "snapshots")
+	if err := os.MkdirAll(root, 0755); err != nil {
+		return nil, err
+	}
+	id, staging, err := reserveSnapshot(root, base)
+	if err != nil {
+		return nil, err
+	}
+	res := &Result{CatalogID: id, SnapshotDir: filepath.Join(root, id), Locales: []string{}}
+	cleanup := staging
+	defer func() {
+		if cleanup != "" {
+			_ = os.RemoveAll(cleanup)
+		}
+	}()
+
+	positions, atlasCount, err := packAtlases(icons, filepath.Join(staging, "atlases"))
+	if err != nil {
+		return nil, fmt.Errorf("pack icons: %w", err)
+	}
+	res.AtlasCount, res.Counts.Icons = atlasCount, len(positions)
+	if err := buildDB(filepath.Join(staging, "catalog.db"), opts, m, res, positions); err != nil {
+		return nil, fmt.Errorf("build catalog: %w", err)
+	}
+	if err := os.Rename(staging, res.SnapshotDir); err != nil {
+		return nil, err
+	}
+	cleanup = res.SnapshotDir
+	if err := publish(opts.OutDir, id); err != nil {
+		return nil, err
+	}
+	cleanup = ""
+	return res, nil
+}
+
+func reserveSnapshot(root, base string) (id, temp string, err error) {
+	for n := 1; ; n++ {
+		id = base
+		if n > 1 {
+			id += "-" + strconv.Itoa(n)
+		}
+		final := filepath.Join(root, id)
+		temp = final + ".tmp"
+		if err := os.Mkdir(temp, 0755); errors.Is(err, os.ErrExist) {
+			continue
+		} else if err != nil {
+			return "", "", err
+		}
+		if _, err := os.Lstat(final); errors.Is(err, os.ErrNotExist) {
+			return id, temp, nil
+		} else {
+			if removeErr := os.Remove(temp); removeErr != nil {
+				return "", "", removeErr
+			}
+			if err != nil {
+				return "", "", err
+			}
+		}
+	}
+}
+
+func publish(root, id string) (err error) {
+	current := filepath.Join(root, "current.json")
+	f, err := os.CreateTemp(root, "current-*.json.tmp")
+	if err != nil {
+		return err
+	}
+	temp := f.Name()
+	defer func() {
+		if err != nil {
+			_ = os.Remove(temp)
+		}
+	}()
+	err = json.NewEncoder(f).Encode(struct {
+		CatalogID string `json:"catalogId"`
+	}{id})
+	if err == nil {
+		err = f.Sync()
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(temp, current)
+}
+
+func buildDB(path string, opts Options, m *dump.Manifest, res *Result, icons map[string]position) (err error) {
+	db, err := store.CreateDB(path)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, db.Close()) }()
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	c := loader{tx: tx, stmts: map[string]*sql.Stmt{}, keys: map[string]map[string]string{
+		"item": {}, "fluid": {}, "category": {},
+	}, icons: icons}
+	if err := c.load(opts, res); err != nil {
+		return err
+	}
+	if err := c.metadata(m, res); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if _, err := db.Exec(`ANALYZE`); err != nil {
+		return err
+	}
+	_, err = db.Exec(`VACUUM`)
+	return err
+}

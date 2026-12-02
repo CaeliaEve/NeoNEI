@@ -1,0 +1,21 @@
+# Build outputs & binaries
+/server/neonei
+/server/neonei.exe
+/server/bin/
+*.exe
+*.test
+*.out
+
+# Local runtime & catalog data
+/data/
+/catalog/
+/dumps/
+*.db
+*.db-shm
+*.db-wal
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
