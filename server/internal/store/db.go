@@ -24,6 +24,7 @@ var ErrNotFound = errors.New("catalog record not found")
 type Store struct {
 	db                          *sql.DB
 	id, atlasDir, defaultLocale string
+	producers                   recipeMetadataCache
 }
 
 func openDB(path, params string) (*sql.DB, error) {
@@ -76,7 +77,9 @@ func OpenCatalog(catalogRoot string) (*Store, error) {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	snapshot := filepath.Join(catalogRoot, "snapshots", current.CatalogID)
-	db, err := openDB(filepath.Join(snapshot, "catalog.db"), "mode=ro&immutable=1")
+	// Recipe lookups touch scattered pages. Map immutable snapshots so repeated
+	// reads can use the OS page cache without copying pages into SQLite's cache.
+	db, err := openDB(filepath.Join(snapshot, "catalog.db"), "mode=ro&immutable=1&_pragma=mmap_size(1073741824)")
 	if err != nil {
 		return nil, err
 	}

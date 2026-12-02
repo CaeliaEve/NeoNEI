@@ -146,7 +146,7 @@ func buildDB(path string, opts Options, m *dump.Manifest, res *Result, icons map
 	}
 	defer tx.Rollback()
 	c := loader{tx: tx, stmts: map[string]*sql.Stmt{}, keys: map[string]map[string]string{
-		"item": {}, "fluid": {}, "category": {},
+		"item": {}, "fluid": {}, "category": {}, "domain": {},
 	}, icons: icons}
 	if err := c.load(opts, res); err != nil {
 		return err

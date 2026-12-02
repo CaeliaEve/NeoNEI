@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 
 	"github.com/CaeliaEve/NeoNEI/server/internal/dump"
 )
@@ -64,9 +65,9 @@ func (s *Store) ListCategories(lang string) ([]CategorySummary, error) {
 }
 
 func (s *Store) GetRecipe(id, lang string) (*RecipeDetail, error) {
-	r, err := scanRecipe(s.db.QueryRow(`SELECT id, payload_json FROM recipes WHERE id=?`, id))
+	r, err := s.GetRecipeSummary(id)
 	if err != nil {
-		return nil, notFound(err)
+		return nil, err
 	}
 	args := append(s.localeArgs(lang), sql.Named("id", r.Category))
 	c, err := scanCategory(s.db.QueryRow(`SELECT `+categoryColumns+`c.recipe_count FROM categories c`+
@@ -79,8 +80,127 @@ func (s *Store) GetRecipe(id, lang string) (*RecipeDetail, error) {
 	refs := make(map[string]string)
 	recipeRefs(refs, r)
 	catalystRefs(refs, c)
-	entities, err := s.hydrate(refs, lang)
+	entities, err := s.Hydrate(refs, lang)
 	return &RecipeDetail{RecipeSummary: r, Category: c, Entities: entities}, err
+}
+
+func (s *Store) GetRecipeSummary(id string) (RecipeSummary, error) {
+	r, err := scanRecipe(s.db.QueryRow(`SELECT id, payload_json FROM recipes WHERE id=?`, id))
+	return r, notFound(err)
+}
+
+type RecipeMetadata struct {
+	ID, Category, Adapter string
+	VoltageTier           *string
+	Order                 int
+}
+
+type recipeMetadataKey struct {
+	entity, aboveTiers string
+}
+
+// Cache only high-fanout, category-unfiltered lookups. The catalog is immutable,
+// so results can be shared across requests and bounded by their total row count.
+type recipeMetadataCache struct {
+	mu      sync.RWMutex
+	entries map[recipeMetadataKey][]RecipeMetadata
+	fifo    []recipeMetadataKey
+	rows    int
+}
+
+func (c *recipeMetadataCache) get(key recipeMetadataKey) []RecipeMetadata {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.entries[key]
+}
+
+func (c *recipeMetadataCache) put(key recipeMetadataKey, rows []RecipeMetadata) {
+	const maxRows = 32 * 1024
+	if len(rows) < 128 || len(rows) > maxRows {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, exists := c.entries[key]; exists {
+		return
+	}
+	if c.entries == nil {
+		c.entries = make(map[recipeMetadataKey][]RecipeMetadata)
+	}
+	for c.rows+len(rows) > maxRows {
+		old := c.fifo[0]
+		c.rows -= len(c.entries[old])
+		delete(c.entries, old)
+		c.fifo[0] = recipeMetadataKey{}
+		c.fifo = c.fifo[1:]
+	}
+	c.entries[key] = rows
+	c.fifo = append(c.fifo, key)
+	c.rows += len(rows)
+}
+
+// ProducingRecipeMetadata returns read-only metadata; callers rank a separate slice.
+func (s *Store) ProducingRecipeMetadata(entityID string, excludedCategories, aboveVoltageTiers []string) ([]RecipeMetadata, error) {
+	cacheable := len(excludedCategories) == 0
+	key := recipeMetadataKey{entityID, strings.Join(aboveVoltageTiers, ",")}
+	if cacheable {
+		if cached := s.producers.get(key); cached != nil {
+			return cached, nil
+		}
+	}
+	query := `SELECT r.id,r.category_id,r.order_idx,r.adapter,r.voltage_tier FROM recipe_edges e
+ JOIN recipes r ON r.id=e.recipe_id WHERE e.entity_id=? AND e.direction='produce'`
+	args := []any{entityID}
+	if len(excludedCategories) > 0 {
+		raw, err := json.Marshal(excludedCategories)
+		if err != nil {
+			return nil, err
+		}
+		query += ` AND e.category_id NOT IN (SELECT value FROM json_each(?))`
+		args = append(args, string(raw))
+	}
+	if len(aboveVoltageTiers) > 0 {
+		query += ` AND (r.voltage_tier IS NULL OR r.voltage_tier NOT IN (?` + strings.Repeat(",?", len(aboveVoltageTiers)-1) + `))`
+		for _, tier := range aboveVoltageTiers {
+			args = append(args, tier)
+		}
+	}
+	rows, err := collect(s.db, query, func(row scanner) (r RecipeMetadata, err error) {
+		err = row.Scan(&r.ID, &r.Category, &r.Order, &r.Adapter, &r.VoltageTier)
+		return
+	}, args...)
+	if err == nil && cacheable {
+		s.producers.put(key, rows)
+	}
+	return rows, err
+}
+
+// RecipeSummaries loads a batch in the caller's ranking order.
+func (s *Store) RecipeSummaries(ids []string) ([]RecipeSummary, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	rows, err := collect(s.db, `SELECT id,payload_json FROM recipes WHERE id IN (?`+
+		strings.Repeat(",?", len(ids)-1)+`)`, scanRecipe, args...)
+	if err != nil {
+		return nil, err
+	}
+	byID := make(map[string]RecipeSummary, len(rows))
+	for _, r := range rows {
+		byID[r.ID] = r
+	}
+	for i, id := range ids {
+		r, ok := byID[id]
+		if !ok {
+			return nil, ErrNotFound
+		}
+		rows[i] = r
+	}
+	return rows, nil
 }
 
 type RecipeFilters struct {
@@ -141,7 +261,7 @@ func (s *Store) ItemRecipes(id, direction, category, lang string, page, limit in
 	for _, c := range p.Categories {
 		catalystRefs(refs, c)
 	}
-	p.Entities, err = s.hydrate(refs, lang)
+	p.Entities, err = s.Hydrate(refs, lang)
 	return p, err
 }
 
@@ -176,7 +296,7 @@ func (s *Store) CategoryRecipes(id, lang string, filters RecipeFilters, page, li
 	for _, recipe := range p.Recipes {
 		recipeRefs(refs, recipe)
 	}
-	p.Entities, err = s.hydrate(refs, lang)
+	p.Entities, err = s.Hydrate(refs, lang)
 	return p, err
 }
 
@@ -220,10 +340,13 @@ func catalystRefs(refs map[string]string, c CategorySummary) {
 }
 
 type DomainSummary struct {
-	Domain     string `json:"domain"`
-	ID         string `json:"id"`
-	Name       string `json:"name"`
-	SearchText string `json:"searchText"`
+	Domain     string   `json:"domain"`
+	ID         string   `json:"id"`
+	Name       string   `json:"name"`
+	PlainName  string   `json:"plainName"`
+	Locale     string   `json:"locale"`
+	Tooltip    []string `json:"tooltip"`
+	SearchText string   `json:"searchText"`
 }
 type DomainPage struct {
 	Records []DomainSummary `json:"records"`
@@ -236,39 +359,59 @@ type DomainDetail struct {
 	Entities    map[string]ItemSummary `json:"entities"`
 }
 
-const domainColumns = `d.domain, d.id, d.name, d.search_text`
+const domainID = `d.domain || ':' || d.id`
+const domainColumns = `d.domain, d.id, coalesce(l.name,d.name), coalesce(l.plain_name,d.name),
+ coalesce(l.locale,''), coalesce(l.tooltip_json,'[]'), d.search_text`
 
-func scanDomain(row scanner) (d DomainSummary, err error) {
-	err = row.Scan(&d.Domain, &d.ID, &d.Name, &d.SearchText)
-	return
+func (d *DomainSummary) scan(row scanner, more ...any) error {
+	var tooltip []byte
+	if err := row.Scan(append([]any{&d.Domain, &d.ID, &d.Name, &d.PlainName, &d.Locale, &tooltip, &d.SearchText}, more...)...); err != nil {
+		return err
+	}
+	return json.Unmarshal(tooltip, &d.Tooltip)
 }
 
-func (s *Store) ListDomain(domain, q, itemID, _ string, page, limit int) (*DomainPage, error) {
-	from := ` FROM domain_records d WHERE d.domain=:domain`
-	args := []any{sql.Named("domain", domain)}
+func scanDomain(row scanner) (DomainSummary, error) {
+	var d DomainSummary
+	err := d.scan(row)
+	return d, err
+}
+
+func (s *Store) ListDomain(domain, q, itemID, lang string, page, limit int) (*DomainPage, error) {
+	where := ` WHERE 1=1`
+	var args []any
+	if domain != "" {
+		where += ` AND d.domain=:domain`
+		args = append(args, sql.Named("domain", domain))
+	}
 	if q != "" {
-		from += ` AND (instr(lower(d.search_text),lower(:q))>0 OR instr(lower(d.name),lower(:q))>0 OR instr(lower(d.id),lower(:q))>0)`
-		args = append(args, sql.Named("q", q))
+		where += ` AND (instr(lower(d.search_text),:q)>0 OR instr(lower(d.name),:q)>0
+ OR instr(lower(d.id),:q)>0 OR ` + localizedMatch(`'domain'`, domainID, true) + `)`
+		args = append(args, sql.Named("q", strings.ToLower(q)))
 	}
 	if itemID != "" {
-		from += ` AND EXISTS (SELECT 1 FROM domain_item_links l WHERE l.domain=d.domain AND l.record_id=d.id AND l.item_id=:item)`
+		where += ` AND EXISTS (SELECT 1 FROM domain_item_links dl WHERE dl.domain=d.domain AND dl.record_id=d.id AND dl.item_id=:item)`
 		args = append(args, sql.Named("item", itemID))
 	}
+	const from = ` FROM domain_records d`
 	p := new(DomainPage)
-	if err := s.db.QueryRow(`SELECT count(*)`+from, args...).Scan(&p.Total); err != nil {
+	if err := s.db.QueryRow(`SELECT count(*)`+from+where, args...).Scan(&p.Total); err != nil {
 		return nil, err
 	}
+	const order = ` ORDER BY d.name, d.domain, d.id`
 	var err error
-	p.Records, err = collect(s.db, `SELECT `+domainColumns+from+` ORDER BY d.name, d.id LIMIT :limit OFFSET :offset`, scanDomain,
-		append(args, pagination(page, limit)...)...)
+	p.Records, err = collect(s.db, `SELECT `+domainColumns+` FROM (SELECT d.*`+from+where+order+
+		` LIMIT :limit OFFSET :offset) d`+localeJoin(`'domain'`, domainID)+order, scanDomain,
+		append(append(args, pagination(page, limit)...), s.localeArgs(lang)...)...)
 	return p, err
 }
 
 func (s *Store) GetDomainRecord(domain, id, lang string) (*DomainDetail, error) {
 	v := new(DomainDetail)
 	var data []byte
-	err := s.db.QueryRow(`SELECT `+domainColumns+`, d.payload_json FROM domain_records d WHERE d.domain=? AND d.id=?`, domain, id).
-		Scan(&v.Domain, &v.ID, &v.Name, &v.SearchText, &data)
+	args := append(s.localeArgs(lang), sql.Named("domain", domain), sql.Named("id", id))
+	err := v.scan(s.db.QueryRow(`SELECT `+domainColumns+`, d.payload_json FROM domain_records d`+
+		localeJoin(`'domain'`, domainID)+` WHERE d.domain=:domain AND d.id=:id`, args...), &data)
 	if err != nil {
 		return nil, notFound(err)
 	}
@@ -281,6 +424,6 @@ func (s *Store) GetDomainRecord(domain, id, lang string) (*DomainDetail, error) 
 	for _, id := range v.LinkedItems {
 		refs[id] = "item"
 	}
-	v.Entities, err = s.hydrate(refs, lang)
+	v.Entities, err = s.Hydrate(refs, lang)
 	return v, err
 }

@@ -26,14 +26,20 @@ func parsePaging(q url.Values, defaultLimit, maxLimit int) (paging, error) {
 		}
 		p.Page = page
 	}
-	if q.Has("limit") {
-		limit, err := strconv.Atoi(q.Get("limit"))
-		if err != nil || limit < 1 || limit > maxLimit {
-			return p, fmt.Errorf("limit must be an integer between 1 and %d", maxLimit)
-		}
-		p.Limit = limit
+	limit, err := parseLimit(q, defaultLimit, maxLimit)
+	p.Limit = limit
+	return p, err
+}
+
+func parseLimit(q url.Values, defaultLimit, maxLimit int) (int, error) {
+	if !q.Has("limit") {
+		return defaultLimit, nil
 	}
-	return p, nil
+	limit, err := strconv.Atoi(q.Get("limit"))
+	if err != nil || limit < 1 || limit > maxLimit {
+		return 0, fmt.Errorf("limit must be an integer between 1 and %d", maxLimit)
+	}
+	return limit, nil
 }
 
 func (h *catalogAPI) items(w http.ResponseWriter, r *http.Request, q url.Values) {

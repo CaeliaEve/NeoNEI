@@ -366,6 +366,53 @@ func TestSearchRelevance(t *testing.T) {
 	}
 }
 
+func TestDomainLocales(t *testing.T) {
+	opts := fixture(t)
+	writeLines(t, opts.DumpDir, "domains/structures.jsonl.gz",
+		dump.DomainRecord{Domain: "structures", ID: "1000", Name: "Electric Blast Furnace", LinkedItems: []string{steelKey}},
+		dump.DomainRecord{Domain: "structures", ID: "1001", Name: "Old Machine"})
+	translations := filepath.Join(t.TempDir(), "zh_CN.jsonl.gz")
+	writeLines(t, filepath.Dir(translations), filepath.Base(translations),
+		dump.LocaleEntry{Kind: "domain", Key: "structures:1000", Name: "§a电力高炉", Tooltip: []string{"需要线圈"}},
+		dump.LocaleEntry{Kind: "domain", Key: "structures:missing", Name: "orphan"})
+	writeLines(t, opts.DumpDir, "locales/en_US.jsonl.gz",
+		dump.LocaleEntry{Kind: "domain", Key: "structures:1000", Name: "Electric Blast Furnace", Tooltip: []string{"Requires coils"}})
+	opts.LocaleInputs = append(opts.LocaleInputs, translations)
+	must(compile.Compile(opts))(t)
+	s := must(store.OpenCatalog(opts.OutDir))(t)
+	t.Cleanup(func() { check(t, s.Close()) })
+
+	for _, q := range []string{"电力高炉", "DIANLIGAOLU", "dlgl", "electric blast furnace", "1000", "需要线圈", "requires COILS"} {
+		page := must(s.ListDomain("structures", q, entityID("i_", steelKey), "zh_CN", 1, 10))(t)
+		if page.Total != 1 || len(page.Records) != 1 || page.Records[0].PlainName != "电力高炉" ||
+			page.Records[0].Name != "§a电力高炉" || page.Records[0].Locale != "zh_CN" ||
+			!slices.Equal(page.Records[0].Tooltip, []string{"需要线圈"}) {
+			t.Errorf("%q: %+v", q, page)
+		}
+	}
+	english := must(s.ListDomain("structures", "dlgl", "", "en_US", 1, 10))(t)
+	if english.Total != 1 || english.Records[0].Name != "Electric Blast Furnace" || english.Records[0].Locale != "en_US" {
+		t.Fatalf("match another locale without changing display: %+v", english)
+	}
+	if page := must(s.ListDomain("", "orphan", "", "zh_CN", 1, 10))(t); page.Total != 0 {
+		t.Fatalf("orphan translation: %+v", page)
+	}
+	d := must(s.GetDomainRecord("structures", "1000", "zh_CN"))(t)
+	if d.PlainName != "电力高炉" || d.Locale != "zh_CN" || d.Entities[entityID("i_", steelKey)].PlainName != "钢锭" {
+		t.Fatalf("detail: %+v", d)
+	}
+	i := must(s.GetItem(entityID("i_", steelKey), "zh_CN"))(t)
+	if !slices.ContainsFunc(i.Domains, func(d store.DomainSummary) bool {
+		return d.Domain == "structures" && d.ID == "1000" && d.Locale == "zh_CN" && d.PlainName == "电力高炉"
+	}) {
+		t.Fatalf("linked domains: %+v", i.Domains)
+	}
+	old := must(s.GetDomainRecord("structures", "1001", "zh_CN"))(t)
+	if old.Name != "Old Machine" || old.PlainName != old.Name || old.Locale != "" || old.Tooltip == nil || len(old.Tooltip) != 0 {
+		t.Fatalf("old dump fallback: %+v", old)
+	}
+}
+
 func TestSupplementalDiagnostics(t *testing.T) {
 	for _, shared := range []bool{false, true} {
 		t.Run(fmt.Sprint("shared=", shared), func(t *testing.T) {

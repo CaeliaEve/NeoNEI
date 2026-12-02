@@ -1,9 +1,41 @@
 package store
 
 import (
+	"database/sql"
 	"strings"
 	"unicode"
 )
+
+// Match translations independently of the locale selected for display.
+func localizedMatch(kind, id string, tooltip bool) string {
+	extra := ""
+	if tooltip {
+		extra = ` OR instr(lower(t.tooltip_json),:q)>0`
+	}
+	return `EXISTS (SELECT 1 FROM i18n t WHERE t.entity_kind=` + kind + ` AND t.entity_id=` + id +
+		` AND (instr(lower(t.plain_name),:q)>0 OR instr(t.pinyin_full,:q)>0 OR instr(t.pinyin_abbr,:q)>0` + extra + `))`
+}
+
+type CategorySearchPage struct {
+	Total      int               `json:"total"`
+	Categories []CategorySummary `json:"categories"`
+}
+
+func (s *Store) SearchCategories(q, lang string, limit int) (*CategorySearchPage, error) {
+	const from = ` FROM categories c WHERE instr(lower(c.id),:q)>0 OR `
+	match := from + localizedMatch(`'category'`, `c.id`, false)
+	args := []any{sql.Named("q", strings.ToLower(q))}
+	p := new(CategorySearchPage)
+	if err := s.db.QueryRow(`SELECT count(*)`+match, args...).Scan(&p.Total); err != nil {
+		return nil, err
+	}
+	const order = ` ORDER BY c.order_idx,c.id`
+	var err error
+	p.Categories, err = collect(s.db, `SELECT `+categoryColumns+`c.recipe_count FROM (SELECT c.*`+match+order+
+		` LIMIT :limit) c`+localeJoin(`'category'`, `c.id`)+order, scanCategory,
+		append(append(args, sql.Named("limit", limit)), s.localeArgs(lang)...)...)
+	return p, err
+}
 
 func isCJK(r rune) bool {
 	return unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul)

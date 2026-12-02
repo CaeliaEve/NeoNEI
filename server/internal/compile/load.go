@@ -197,7 +197,15 @@ func (c *loader) oreGroup(v dump.OreGroup) error {
 func (c *loader) group(v dump.ItemGroup) error {
 	members := make(map[string]struct{}, len(v.Members))
 	for _, key := range v.Members {
+		if _, seen := members[key]; seen {
+			continue
+		}
 		members[key] = struct{}{}
+		if id := c.keys["item"][key]; id != "" {
+			if err := c.exec(`UPDATE items SET group_key=? WHERE id=? AND coalesce(group_key,'')=''`, v.Key, id); err != nil {
+				return err
+			}
+		}
 	}
 	var representative any
 	if v.Representative != "" {
@@ -293,6 +301,8 @@ func (c *loader) domain(v dump.DomainRecord) error {
 	if v.ID == "" {
 		return errors.New("missing domain record ID")
 	}
+	key := v.Domain + ":" + v.ID
+	c.keys["domain"][key] = key
 	data := v.Data
 	if len(data) == 0 {
 		data = json.RawMessage("null")

@@ -139,10 +139,14 @@ func (s *Store) SearchItems(q ItemQuery) (*ItemPage, error) {
 		// Resolve locale only for FTS hits, then fetch entities by primary key.
 		cte = `WITH hits AS MATERIALIZED (
  SELECT f.entity_id, f.entity_kind FROM search_fts f
- WHERE search_fts MATCH :match AND f.locale=coalesce((
+ WHERE search_fts MATCH :match AND (:kind='' OR f.entity_kind=:kind) AND f.locale=coalesce((
   SELECT t.locale FROM i18n t WHERE t.entity_kind=f.entity_kind AND t.entity_id=f.entity_id
   ORDER BY CASE t.locale WHEN :lang THEN 0 WHEN :fallback THEN 1 ELSE 2 END, t.locale LIMIT 1),'')) `
-		args = append(s.localeArgs(q.Lang), sql.Named("match", match))
+		kind := ""
+		if q.Kind == "item" || q.Kind == "fluid" {
+			kind = q.Kind
+		}
+		args = append(s.localeArgs(q.Lang), sql.Named("match", match), sql.Named("kind", kind))
 		itemSQL += ` WHERE id IN (SELECT entity_id FROM hits WHERE entity_kind='item')`
 		fluidSQL += ` WHERE id IN (SELECT entity_id FROM hits WHERE entity_kind='fluid')`
 	}
@@ -231,8 +235,9 @@ func (s *Store) GetItem(id, lang string) (*ItemDetail, error) {
 	if err != nil {
 		return nil, err
 	}
-	v.Domains, err = collect(s.db, `SELECT `+domainColumns+` FROM domain_item_links l JOIN domain_records d
-  ON d.domain=l.domain AND d.id=l.record_id WHERE l.item_id=? ORDER BY d.domain, d.name, d.id`, scanDomain, id)
+	v.Domains, err = collect(s.db, `SELECT `+domainColumns+` FROM domain_item_links dl JOIN domain_records d
+  ON d.domain=dl.domain AND d.id=dl.record_id`+localeJoin(`'domain'`, domainID)+
+		` WHERE dl.item_id=:id ORDER BY d.domain, d.name, d.id`, scanDomain, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -243,24 +248,16 @@ func (s *Store) GetItem(id, lang string) (*ItemDetail, error) {
 	return v, err
 }
 
-// hydrate uses one query for all references and leaves a displayable entry for
+// Hydrate uses one query for all references and leaves a displayable entry for
 // raw keys that were not indexed in the dump.
-func (s *Store) hydrate(refs map[string]string, lang string) (map[string]ItemSummary, error) {
+func (s *Store) Hydrate(refs map[string]string, lang string) (map[string]ItemSummary, error) {
 	result := make(map[string]ItemSummary, len(refs))
-	if len(refs) == 0 {
-		return result, nil
-	}
 	ids := make([]string, 0, len(refs))
 	for id, kind := range refs {
 		ids = append(ids, id)
 		result[id] = ItemSummary{ID: id, Key: id, Registry: id, Name: id, PlainName: id, Kind: kind}
 	}
-	raw, err := json.Marshal(ids)
-	if err != nil {
-		return nil, err
-	}
-	found, err := collect(s.db, `SELECT `+entityColumns+` FROM `+entities+localeJoin(`e.kind`, `e.id`)+
-		` WHERE e.id IN (SELECT value FROM json_each(:ids))`, scanItem, append(s.localeArgs(lang), sql.Named("ids", string(raw)))...)
+	found, err := s.hydrateFound(ids, lang)
 	if err != nil {
 		return nil, err
 	}
@@ -268,6 +265,42 @@ func (s *Store) hydrate(refs map[string]string, lang string) (map[string]ItemSum
 		result[v.ID] = v
 	}
 	return result, nil
+}
+
+func (s *Store) hydrateFound(ids []string, lang string) ([]ItemSummary, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	raw, err := json.Marshal(ids)
+	if err != nil {
+		return nil, err
+	}
+	return collect(s.db, `SELECT `+entityColumns+` FROM `+entities+localeJoin(`e.kind`, `e.id`)+
+		` WHERE e.id IN (SELECT value FROM json_each(:ids))`, scanItem, append(s.localeArgs(lang), sql.Named("ids", string(raw)))...)
+}
+
+// EntityKinds looks up catalog membership by ID without fetching translations or item details.
+func (s *Store) EntityKinds(ids []string) (map[string]string, error) {
+	raw, err := json.Marshal(ids)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(`WITH ids AS (SELECT value AS id FROM json_each(?))
+ SELECT i.id,'item' FROM ids JOIN items i ON i.id=ids.id
+ UNION ALL SELECT f.id,'fluid' FROM ids JOIN fluids f ON f.id=ids.id`, string(raw))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := make(map[string]string, len(ids))
+	for rows.Next() {
+		var id, kind string
+		if err := rows.Scan(&id, &kind); err != nil {
+			return nil, err
+		}
+		result[id] = kind
+	}
+	return result, rows.Err()
 }
 
 type scanner interface{ Scan(...any) error }

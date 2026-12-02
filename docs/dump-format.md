@@ -181,8 +181,11 @@
 ### 8. `locales/<locale>.jsonl.gz`
 ```json
 {"kind": "item", "key": "gregtech:gt.metaitem.01@11035", "name": "钢锭", "tooltip": ["Fe", "§7熔点: 1811 K"]}
+{"kind": "domain", "key": "structures:1000", "name": "电力高炉", "tooltip": ["需要线圈"]}
 ```
-- `kind`: `"item"` | `"fluid"` | `"category"`
+- `kind`: `"item"` | `"fluid"` | `"category"` | `"domain"`。
+- `kind: "domain"` 的 `key` 必须是 `<domain>:<id>`，与领域记录的 `domain` 和 `id` 精确匹配。`id` 本身可包含冒号。`tooltip` 为字符串数组，例如结构说明、化学式或突变条件；没有内容时为 `[]`。
+- `data` 和 `all` 导出在写入领域记录时同时写入当前语言的本地化行。`locale` 导出仅写本地化行，可与已有数据导出合并。旧导出缺少领域本地化行时仍可编译，显示原始领域名称。
 
 ### 9. `domains/<domain>.jsonl.gz`
 ```json

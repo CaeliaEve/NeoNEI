@@ -16,11 +16,13 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/CaeliaEve/NeoNEI/server/internal/api"
 	"github.com/CaeliaEve/NeoNEI/server/internal/compile"
 	"github.com/CaeliaEve/NeoNEI/server/internal/dump"
+	"github.com/CaeliaEve/NeoNEI/server/internal/plan"
 	"github.com/CaeliaEve/NeoNEI/server/internal/store"
 )
 
@@ -393,7 +395,15 @@ func TestCatalogHTTP(t *testing.T) {
 
 func (f fixture) request(t *testing.T, method, path string, tags ...string) (*http.Response, []byte) {
 	t.Helper()
-	req := must(http.NewRequest(method, f.server.URL+path, nil))(t)
+	return f.requestBody(t, method, path, nil, tags...)
+}
+
+func (f fixture) requestBody(t *testing.T, method, path string, input io.Reader, tags ...string) (*http.Response, []byte) {
+	t.Helper()
+	req := must(http.NewRequest(method, f.server.URL+path, input))(t)
+	if input != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	for _, tag := range tags {
 		req.Header.Add("If-None-Match", tag)
 	}
@@ -401,7 +411,7 @@ func (f fixture) request(t *testing.T, method, path string, tags ...string) (*ht
 	defer res.Body.Close()
 	body := must(io.ReadAll(res.Body))(t)
 	for header, want := range map[string]string{
-		"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET, OPTIONS", "Access-Control-Allow-Headers": "Content-Type, If-None-Match",
+		"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET, POST, OPTIONS", "Access-Control-Allow-Headers": "Content-Type, If-None-Match",
 	} {
 		if got := res.Header.Get(header); got != want {
 			t.Errorf("%s %s: %s = %q, want %q", method, path, header, got, want)
@@ -438,9 +448,209 @@ func (f fixture) expectError(t *testing.T, method, path string, status int, code
 
 func (f fixture) checkJSON(t *testing.T, res *http.Response, body []byte, status int) {
 	t.Helper()
+	cache, tag := "public, max-age=60", f.etag
+	if res.Request.URL.Path == "/api/v1/plan" {
+		cache, tag = "no-store", ""
+	}
 	if res.StatusCode != status || res.Header.Get("Content-Type") != "application/json; charset=utf-8" ||
-		res.Header.Get("Cache-Control") != "public, max-age=60" || res.Header.Get("ETag") != f.etag {
+		res.Header.Get("Cache-Control") != cache || res.Header.Get("ETag") != tag {
 		t.Fatalf("%s %s: %s %v %s", res.Request.Method, res.Request.URL.Path, res.Status, res.Header, body)
+	}
+}
+
+func TestBatch1SearchAndBrowse(t *testing.T) {
+	f := newFixture(t, func(dir string) {
+		writeLines(t, dir, "locales/zh_CN.jsonl.gz",
+			dump.LocaleEntry{Kind: "item", Key: steelKey, Name: "§a钢锭"},
+			dump.LocaleEntry{Kind: "item", Key: plateKey, Name: "钢锭板"},
+			dump.LocaleEntry{Kind: "fluid", Key: fluidKey, Name: "钢锭熔液"},
+			dump.LocaleEntry{Kind: "category", Key: assembler, Name: "钢锭组装机"},
+			dump.LocaleEntry{Kind: "domain", Key: "gt_materials:Steel", Name: "钢锭材料"},
+			dump.LocaleEntry{Kind: "domain", Key: "structures:1000", Name: "钢锭高炉", Tooltip: []string{"线圈"}})
+		writeLines(t, dir, "domains/structures.jsonl.gz",
+			dump.DomainRecord{Domain: "structures", ID: "1000", Name: "Steel Furnace", LinkedItems: []string{steelKey}})
+		writeLines(t, dir, "ore_dict.jsonl.gz",
+			dump.OreGroup{Ore: "plateSteel", Members: []string{plateKey}},
+			dump.OreGroup{Ore: "ingotSteel", Members: []string{plateKey, steelKey}})
+		writeLines(t, dir, "groups.jsonl.gz",
+			dump.ItemGroup{Key: "gt.ingot", Order: 1, Representative: steelKey, Members: []string{plateKey, steelKey}},
+			dump.ItemGroup{Key: "zz.empty", Order: 0, Representative: "missing:key"},
+			dump.ItemGroup{Key: "aa.empty", Order: 0})
+	})
+	type searchResult struct {
+		Query         string
+		Limit         int
+		Items, Fluids store.ItemPage
+		Categories    store.CategorySearchPage
+		Domains       store.DomainPage
+	}
+	for _, q := range []string{"钢锭", "gangding", "gd"} {
+		got := getJSON[searchResult](t, f, "/api/v1/search?lang=zh_CN&limit=1&q="+url.QueryEscape(" "+q+" "))
+		if got.Query != q || got.Limit != 1 || got.Items.Total != 2 || got.Fluids.Total != 1 ||
+			got.Categories.Total != 1 || got.Domains.Total != 2 || len(got.Items.Items) != 1 ||
+			len(got.Domains.Records) != 1 || got.Items.Items[0].ID != f.steel || got.Fluids.Items[0].ID != f.fluid ||
+			got.Categories.Categories[0].ID != assembler || got.Domains.Records[0].Locale != "zh_CN" {
+			t.Fatalf("search %q: %+v", q, got)
+		}
+	}
+	got := getJSON[searchResult](t, f, "/api/v1/search?lang=zh_CN&q=1000")
+	if got.Limit != 8 || got.Domains.Total != 1 || got.Domains.Records[0].Domain != "structures" ||
+		got.Items.Items == nil || got.Fluids.Items == nil || got.Categories.Categories == nil {
+		t.Fatalf("search by ID: %+v", got)
+	}
+	got = getJSON[searchResult](t, f, "/api/v1/search?q="+assembler)
+	if got.Categories.Total != 1 || got.Categories.Categories[0].ID != assembler {
+		t.Fatalf("category search by ID: %+v", got)
+	}
+	for _, q := range []string{"", "?q=+", "?q=steel&limit=0", "?q=steel&limit=26", "?q=steel&limit=abc"} {
+		f.expectError(t, http.MethodGet, "/api/v1/search"+q, http.StatusBadRequest, "invalid_query")
+	}
+
+	type oresPage struct {
+		paging
+		store.OrePage
+	}
+	ores := getJSON[oresPage](t, f, "/api/v1/ores?q=STEEL&page=2&limit=1")
+	if ores.Page != 2 || ores.Limit != 1 || ores.Total != 2 || !slices.Equal(ores.Ores, []store.OreSummary{{Ore: "plateSteel", Count: 1}}) {
+		t.Fatalf("ores page: %+v", ores)
+	}
+	ores = getJSON[oresPage](t, f, "/api/v1/ores?q=INGOT")
+	if ores.Page != 1 || ores.Limit != 60 || ores.Total != 1 || !slices.Equal(ores.Ores, []store.OreSummary{{Ore: "ingotSteel", Count: 2}}) {
+		t.Fatalf("filtered ores: %+v", ores)
+	}
+	type oreDetail struct {
+		Ore string
+		itemPage
+	}
+	const orePath = "/api/v1/ores/ingotSteel"
+	first := getJSON[oreDetail](t, f, orePath+"?limit=1&lang=zh_CN")
+	second := getJSON[oreDetail](t, f, orePath+"?page=2&limit=1&lang=zh_CN")
+	empty := getJSON[oreDetail](t, f, orePath+"?page=3&limit=1")
+	if first.Ore != "ingotSteel" || first.Total != 2 || first.Items[0].ID != f.steel || first.Items[0].PlainName != "钢锭" ||
+		second.Page != 2 || second.Items[0].ID != f.plate || empty.Items == nil || len(empty.Items) != 0 {
+		t.Fatalf("ore members: %+v %+v %+v", first, second, empty)
+	}
+
+	type groupsPage struct {
+		paging
+		store.GroupPage
+	}
+	for _, q := range []string{"GT.INGOT", "钢锭", "GANGDING", "gd"} {
+		groups := getJSON[groupsPage](t, f, "/api/v1/groups?lang=zh_CN&q="+url.QueryEscape(q))
+		if groups.Page != 1 || groups.Limit != 60 || groups.Total != 1 || len(groups.Groups) != 1 {
+			t.Fatalf("groups search %q: %+v", q, groups)
+		}
+		group := groups.Groups[0]
+		if group.Key != "gt.ingot" || group.Order != 1 || group.MemberCount != 2 ||
+			group.Representative == nil || group.Representative.PlainName != "钢锭" {
+			t.Fatalf("group search %q: %+v", q, group)
+		}
+	}
+	groups := getJSON[groupsPage](t, f, "/api/v1/groups?page=2&limit=1")
+	if groups.Total != 3 || len(groups.Groups) != 1 || groups.Groups[0].Key != "zz.empty" || groups.Groups[0].Representative != nil {
+		t.Fatalf("group paging and missing representative: %+v", groups)
+	}
+	type groupDetail struct {
+		paging
+		store.GroupDetail
+	}
+	group := getJSON[groupDetail](t, f, "/api/v1/groups/gt.ingot?lang=zh_CN&page=2&limit=1")
+	if group.Group.Representative == nil || group.Group.Representative.ID != f.steel || group.Page != 2 ||
+		group.Total != 2 || group.Items[0].ID != f.plate || group.Items[0].PlainName != "钢锭板" {
+		t.Fatalf("group members: %+v", group)
+	}
+	emptyGroup := getJSON[groupDetail](t, f, "/api/v1/groups/aa.empty")
+	if emptyGroup.Total != 0 || emptyGroup.Items == nil || emptyGroup.Group.Representative != nil {
+		t.Fatalf("empty group: %+v", emptyGroup)
+	}
+	for _, path := range []string{"/api/v1/ores/missing", "/api/v1/groups/missing"} {
+		f.expectError(t, http.MethodGet, path, http.StatusNotFound, "not_found")
+	}
+	for _, path := range []string{"/api/v1/ores?limit=201", orePath + "?page=0", "/api/v1/groups?limit=201", "/api/v1/groups/gt.ingot?page=0"} {
+		f.expectError(t, http.MethodGet, path, http.StatusBadRequest, "invalid_query")
+	}
+}
+
+func TestBatch1PlanHTTP(t *testing.T) {
+	const planPath = "/api/v1/plan"
+	const circuit = "gregtech:gt.integrated_circuit@1"
+	f := newFixture(t, func(dir string) {
+		real := dump.Recipe{Category: assembler, Adapter: "gt5u", Order: 1, Inputs: []dump.RecipeInput{
+			{Kind: "item", Choices: []dump.RecipeChoice{{Key: steelKey, Amount: 2, Consume: "consume", Chance: 10000}}},
+			{Kind: "item", Choices: []dump.RecipeChoice{{Key: circuit, Amount: 0, Consume: "keep"}}},
+		}, Outputs: []dump.RecipeOutput{{Key: plateKey, Kind: "item", Amount: 2, Chance: 10000, Role: "result"}}}
+		fake := real
+		fake.Order, fake.Inputs, fake.Properties = 0, nil, json.RawMessage(`{"fake":true}`)
+		hv := "HV"
+		overTier := real
+		overTier.VoltageTier = &hv
+		excluded := real
+		excluded.Category = "crafting"
+		excluded.Order = 0
+		recipes := []dump.Recipe{overTier, excluded, fake, real, {
+			Category: "smelting", Adapter: "gt5u", Inputs: []dump.RecipeInput{
+				{Kind: "fluid", Choices: []dump.RecipeChoice{{Key: fluidKey, Amount: 144, Consume: "consume", Chance: 10000}}},
+			}, Outputs: []dump.RecipeOutput{{Key: steelKey, Kind: "item", Amount: 1, Chance: 10000, Role: "result"}},
+		}}
+		for i := 2; i < 42; i++ {
+			tail := real
+			tail.Order = i
+			tail.Outputs = slices.Clone(real.Outputs)
+			tail.Outputs[0].Amount = int64(i + 1)
+			recipes = append(recipes, tail)
+		}
+		writeLines(t, dir, "recipes.jsonl.gz", recipes...)
+	})
+	bodyJSON := fmt.Sprintf(`{"target":%q,"lang":"zh_CN","maxVoltageTier":"MV","excludeCategories":["crafting"]}`, f.plate)
+	res, body := f.requestBody(t, http.MethodPost, planPath, strings.NewReader(bodyJSON), f.etag, "*")
+	f.checkJSON(t, res, body, http.StatusOK)
+	var got plan.Result
+	check(t, json.Unmarshal(body, &got))
+	if got.Amount != 1 || got.Root.Status != "crafted" || got.Root.Runs != 0.5 ||
+		got.Root.AlternativeCount != 42 || got.Root.CategoryID != assembler || got.Root.VoltageTier != nil ||
+		len(got.Root.Children) != 1 || got.Root.Children[0].RecipeID == "" ||
+		!slices.Equal(got.RawInputs, []plan.Material{{EntityID: f.fluid, Kind: "fluid", Amount: 144}}) ||
+		!slices.Equal(got.Catalysts, []plan.Material{{EntityID: circuit, Kind: "item", Amount: 1}}) ||
+		got.Entities[f.steel].PlainName != "钢锭" || len(got.Entities) != 4 {
+		t.Fatalf("plan: %s", body)
+	}
+	res, body = f.requestBody(t, http.MethodPost, planPath, strings.NewReader(fmt.Sprintf(`{"target":%q}`, f.fluid)))
+	f.checkJSON(t, res, body, http.StatusOK)
+	check(t, json.Unmarshal(body, &got))
+	if got.Root.Status != "raw" || got.Root.EntityID != f.fluid || got.RawInputs[0].Kind != "fluid" {
+		t.Fatalf("fluid target: %s", body)
+	}
+	for _, tc := range []struct {
+		label, input, code string
+		status             int
+	}{
+		{"missing body", "", "invalid_query", 400}, {"null", "null", "invalid_query", 400},
+		{"malformed", `{"target":`, "invalid_query", 400}, {"blank target", `{"target":" "}`, "invalid_query", 400},
+		{"unknown field", fmt.Sprintf(`{"target":%q,"extra":true}`, f.plate), "invalid_query", 400},
+		{"trailing value", fmt.Sprintf(`{"target":%q} {}`, f.plate), "invalid_query", 400},
+		{"type mismatch", fmt.Sprintf(`{"target":%q,"amount":"1"}`, f.plate), "invalid_query", 400},
+		{"bad tier", fmt.Sprintf(`{"target":%q,"maxVoltageTier":"lv"}`, f.plate), "invalid_query", 400},
+		{"bad depth", fmt.Sprintf(`{"target":%q,"maxDepth":0}`, f.plate), "invalid_query", 400},
+		{"bad nodes", fmt.Sprintf(`{"target":%q,"maxNodes":2001}`, f.plate), "invalid_query", 400},
+		{"invalid override", fmt.Sprintf(`{"target":%q,"overrides":{%q:"missing"}}`, f.plate, f.plate), "invalid_query", 400},
+		{"unknown entity", `{"target":"missing"}`, "not_found", 404},
+		{"oversized", fmt.Sprintf(`{"target":%q}`, f.plate) + strings.Repeat(" ", 64<<10), "invalid_query", 400},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			res, body := f.requestBody(t, http.MethodPost, planPath, strings.NewReader(tc.input), f.etag)
+			f.checkJSON(t, res, body, tc.status)
+			var got struct{ Error struct{ Code string } }
+			check(t, json.Unmarshal(body, &got))
+			if got.Error.Code != tc.code {
+				t.Fatalf("want %s: %s", tc.code, body)
+			}
+		})
+	}
+	method := f.expectError(t, http.MethodGet, planPath, http.StatusMethodNotAllowed, "method_not_allowed")
+	preflight, _ := f.request(t, http.MethodOptions, planPath)
+	if preflight.StatusCode != http.StatusNoContent || preflight.Header.Get("Allow") != "POST, OPTIONS" ||
+		method.Header.Get("Allow") != "POST, OPTIONS" {
+		t.Fatalf("plan methods: %v %v", method.Header, preflight.Header)
 	}
 }
 

@@ -52,14 +52,25 @@ func NewHandler(st *store.Store) http.Handler {
 	get("/api/v1/domains", h.domains)
 	get("/api/v1/domains/{domain}", h.domain)
 	get("/api/v1/domains/{domain}/{id}", h.domainRecord)
+	get("/api/v1/search", h.search)
+	get("/api/v1/ores", h.ores)
+	get("/api/v1/ores/{ore}", h.ore)
+	get("/api/v1/groups", h.groups)
+	get("/api/v1/groups/{groupKey}", h.group)
+	mux.HandleFunc("/api/v1/plan", h.plan)
 	get("/assets/atlases/{file}", h.atlas)
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { h.notFound(w) })
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, If-None-Match")
 		if r.Method == http.MethodOptions {
+			allow := "GET, OPTIONS"
+			if r.URL.Path == "/api/v1/plan" {
+				allow = "POST, OPTIONS"
+			}
+			w.Header().Set("Allow", allow)
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
@@ -149,8 +160,10 @@ func (h *catalogAPI) atlas(w http.ResponseWriter, r *http.Request, _ url.Values)
 
 func (h *catalogAPI) jsonHeaders(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "public, max-age=60")
-	w.Header().Set("ETag", h.etag)
+	if w.Header().Get("Cache-Control") != "no-store" {
+		w.Header().Set("Cache-Control", "public, max-age=60")
+		w.Header().Set("ETag", h.etag)
+	}
 }
 
 func (h *catalogAPI) writeJSON(w http.ResponseWriter, r *http.Request, data any, err error) {
@@ -158,7 +171,7 @@ func (h *catalogAPI) writeJSON(w http.ResponseWriter, r *http.Request, data any,
 		h.storeError(w, err)
 		return
 	}
-	if matchesETag(r, h.etag) {
+	if r.Method == http.MethodGet && matchesETag(r, h.etag) {
 		h.jsonHeaders(w)
 		w.WriteHeader(http.StatusNotModified)
 		return
