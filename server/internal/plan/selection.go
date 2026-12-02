@@ -11,7 +11,8 @@ import (
 )
 
 var tiers = []string{"ULV", "LV", "MV", "HV", "EV", "IV", "LuV", "ZPM", "UV", "UHV", "UEV", "UIV", "UMV", "UXV", "MAX"}
-var defaultAdapters = []string{"gt5u", "vanilla_crafting", "tc4", "forestry", "enderio", "botania", "tconstruct", "generic_nei"}
+var defaultAdapters = []string{"gt5u", "vanilla_crafting", "tc4", "forestry", "enderio", "botania", "tconstruct",
+	"avaritia", "bloodmagic", "railcraft", "buildcraft", "ae2", "generic_nei"}
 
 func tierRank(tier string) int { return slices.Index(tiers, tier) }
 
