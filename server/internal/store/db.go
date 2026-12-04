@@ -2,6 +2,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	_ "embed"
 	"encoding/json"
@@ -59,36 +60,73 @@ func CreateDB(path string) (*sql.DB, error) {
 }
 
 func OpenCatalog(catalogRoot string) (*Store, error) {
-	if err := dump.CheckPath(catalogRoot); err != nil {
+	id, err := CurrentCatalogID(catalogRoot)
+	if err != nil {
 		return nil, err
+	}
+	return OpenSnapshot(context.Background(), catalogRoot, id)
+}
+
+func CurrentCatalogID(catalogRoot string) (string, error) {
+	if err := dump.CheckPath(catalogRoot); err != nil {
+		return "", err
 	}
 	path := filepath.Join(catalogRoot, "current.json")
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	var current struct {
 		CatalogID string `json:"catalogId"`
 	}
 	if err := json.Unmarshal(raw, &current); err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
+		return "", fmt.Errorf("%s: %w", path, err)
 	}
 	if err := dump.CheckName(current.CatalogID); err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
+		return "", fmt.Errorf("%s: %w", path, err)
 	}
-	snapshot := filepath.Join(catalogRoot, "snapshots", current.CatalogID)
+	return current.CatalogID, nil
+}
+
+func OpenSnapshot(ctx context.Context, catalogRoot, id string) (*Store, error) {
+	if err := dump.CheckPath(catalogRoot); err != nil {
+		return nil, err
+	}
+	if err := dump.CheckName(id); err != nil {
+		return nil, err
+	}
+	snapshot := filepath.Join(catalogRoot, "snapshots", id)
 	// Recipe lookups touch scattered pages. Map immutable snapshots so repeated
 	// reads can use the OS page cache without copying pages into SQLite's cache.
 	db, err := openDB(filepath.Join(snapshot, "catalog.db"), "mode=ro&immutable=1&_pragma=mmap_size(1073741824)")
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{db: db, id: current.CatalogID, atlasDir: filepath.Join(snapshot, "atlases")}
-	if err := db.QueryRow(`SELECT value FROM meta WHERE key='defaultLocale'`).Scan(&s.defaultLocale); err != nil {
+	s := &Store{db: db, id: id, atlasDir: filepath.Join(snapshot, "atlases")}
+	if err := db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key='defaultLocale'`).Scan(&s.defaultLocale); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("open catalog %q: %w", s.id, err)
 	}
 	return s, nil
+}
+
+// Verify checks a candidate before it replaces a serving snapshot.
+func (s *Store) Verify(ctx context.Context) error {
+	var result string
+	if err := s.db.QueryRowContext(ctx, `PRAGMA quick_check(1)`).Scan(&result); err != nil {
+		return err
+	}
+	if result != "ok" {
+		return fmt.Errorf("SQLite quick_check: %s", result)
+	}
+	// Resolve every catalog table as well: an otherwise valid empty or partial
+	// database can pass quick_check. LIMIT 0 avoids reading the catalog rows.
+	rows, err := s.db.QueryContext(ctx, `SELECT 1 FROM items, fluids, i18n, search_fts, ore_dict,
+		groups, categories, recipes, recipe_edges, domain_records, domain_item_links LIMIT 0`)
+	if err != nil {
+		return err
+	}
+	return rows.Close()
 }
 
 func (s *Store) CatalogID() string { return s.id }

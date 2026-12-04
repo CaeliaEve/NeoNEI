@@ -23,7 +23,7 @@ import (
 const (
 	compileUsage = "compile --dump <dir> [--locale <dir-or-file>]... [--icons <dir-or-tar>] --out <catalog-root>"
 	inspectUsage = "inspect --catalog <catalog-root>"
-	serveUsage   = "serve --catalog <catalog-root> [--addr 127.0.0.1:3002]"
+	serveUsage   = "serve --catalog <catalog-root> [--addr 127.0.0.1:3002] [--reload-interval 2s]"
 )
 
 func main() {
@@ -98,9 +98,11 @@ func useCatalog(command string, args []string) error {
 	fs := flag.NewFlagSet(command, flag.ContinueOnError)
 	root := fs.String("catalog", "", "catalog root directory")
 	usage, address := inspectUsage, "127.0.0.1:3002"
+	var reloadInterval time.Duration
 	if command == "serve" {
 		usage = serveUsage
 		fs.StringVar(&address, "addr", address, "HTTP listen address")
+		fs.DurationVar(&reloadInterval, "reload-interval", 2*time.Second, "catalog pointer check interval (0 disables)")
 	}
 	if err := parseFlags(fs, args, usage); err != nil {
 		return err
@@ -108,14 +110,17 @@ func useCatalog(command string, args []string) error {
 	if *root == "" {
 		return fmt.Errorf("%s requires --catalog", command)
 	}
+	if command == "serve" {
+		if reloadInterval < 0 {
+			return errors.New("--reload-interval cannot be negative")
+		}
+		return serve(*root, address, reloadInterval)
+	}
 	st, err := store.OpenCatalog(*root)
 	if err != nil {
 		return err
 	}
 	defer st.Close()
-	if command == "serve" {
-		return serve(st, address)
-	}
 	meta, err := st.Meta()
 	if err != nil {
 		return err
@@ -123,21 +128,35 @@ func useCatalog(command string, args []string) error {
 	return json.NewEncoder(os.Stdout).Encode(meta)
 }
 
-func serve(st *store.Store, address string) error {
+func serve(root, address string, reloadInterval time.Duration) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	reloader, err := api.NewReloader(ctx, root)
+	if err != nil {
+		return err
+	}
+	defer reloader.Close()
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
 		return err
 	}
 	srv := &http.Server{
-		Handler:           api.NewHandler(st),
+		Handler:           reloader,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
-	fmt.Fprintf(os.Stderr, "neonei: listening on %s (catalogId=%s)\n", listener.Addr(), st.CatalogID())
+	fmt.Fprintf(os.Stderr, "neonei: listening on %s (catalogId=%s)\n", listener.Addr(), reloader.CatalogID())
+	watched := make(chan struct{})
+	go func() {
+		defer close(watched)
+		reloader.Watch(ctx, reloadInterval)
+	}()
+	defer func() {
+		stop()
+		<-watched
+	}()
 	served := make(chan error, 1)
 	go func() { served <- srv.Serve(listener) }()
 	select {

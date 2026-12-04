@@ -20,12 +20,22 @@ cd ..
 ./server/neonei serve --catalog ./catalog
 ```
 
-On Windows, build with `go build -o neonei.exe ./cmd/neonei` and run `./server/neonei.exe`. The server listens at `http://127.0.0.1:3002` by default; check `/api/v1/health` to confirm it is running. After compiling a new snapshot, restart `serve` to load it.
+On Windows, build with `go build -o neonei.exe ./cmd/neonei` and run `./server/neonei.exe`. The server defaults to `http://127.0.0.1:3002`; `/api/v1/health` shows the active `catalogId`. When `compile` publishes to the same catalog directory, `serve` checks for a new snapshot every `2s`. Set `--reload-interval 5s` to change the interval or `--reload-interval 0` to disable it. If a replacement cannot be opened and verified, the server keeps serving the current snapshot.
 
-Windows 上请构建 `neonei.exe` 并运行 `./server/neonei.exe`。服务默认监听 `http://127.0.0.1:3002`，可用 `/api/v1/health` 检查状态。编译新快照后，重启 `serve` 即可加载。
+Windows 上请构建 `neonei.exe` 并运行 `./server/neonei.exe`。服务默认监听 `http://127.0.0.1:3002`，`/api/v1/health` 显示当前 `catalogId`。向同一目录发布新快照后，服务默认每 `2s` 检查一次并热切换。使用 `--reload-interval 5s` 可修改间隔，设为 `0` 可关闭热重载。新快照校验失败时会继续提供旧快照。
 
 Use repeatable `--locale` flags to add locale dump directories or individual `.jsonl.gz` files. `--icons` can point to an icon dump directory or an `icons.tar` file; it defaults to `icons.tar` in the main dump when present.
 
 可重复使用 `--locale` 添加语言导出目录或单个 `.jsonl.gz` 文件。`--icons` 可指定图标导出目录或 `icons.tar` 文件；默认读取主导出目录中的 `icons.tar`（如有）。
+
+GTNH exports can include `cropsnh_crops` (CropsNH crop and breeding data), `mobs_drops` (MobsInfo loot tables), and `gt_underground_fluids` (GregTech underground fluids by dimension). Filter recipes with `adapter=witchery` to find the oven, distillery, spinning wheel, kettle, and cauldron recipes.
+
+GTNH 导出可包含 `cropsnh_crops`（作物与杂交）、`mobs_drops`（生物掉落）和 `gt_underground_fluids`（各维度地下流体）。配方可用 `adapter=witchery` 筛选。
+
+## MCP bridge / MCP 桥接
+
+From `server/`, build `go build -o neonei-mcp ./cmd/neonei-mcp` (`neonei-mcp.exe` on Windows). Configure your MCP client to launch that executable over stdio. The bridge connects to the running NeoNEI HTTP server; `--api` overrides the default `http://127.0.0.1:3002`, and `--timeout` overrides the default `30s`. To expose exporter status and job controls as well, pass `--exporter-dir` with the path to the game's `neonei-exporter` directory.
+
+在 `server/` 中构建 `neonei-mcp`，并在 MCP 客户端中配置此可执行文件，以 stdio 方式运行。通过 `--api` 指定 NeoNEI 服务地址；通过 `--exporter-dir` 指定游戏的 `neonei-exporter` 目录，即可查询导出状态或提交导出任务。
 
 See the [dump format / 导出格式](docs/dump-format.md) and [REST API reference / 接口参考](docs/api.md).

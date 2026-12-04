@@ -1,6 +1,8 @@
 # Build outputs & binaries
 /server/neonei
 /server/neonei.exe
+/server/neonei-mcp
+/server/neonei-mcp.exe
 /server/bin/
 *.exe
 *.test
