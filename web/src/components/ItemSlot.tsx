@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from 'react'
+import { useEffect, useEffectEvent, useId, useState } from 'react'
 import type { ItemSummary } from '../api/types'
 import { itemPath } from '../routes'
 import { useCatalog, useText } from '../state'
@@ -35,20 +35,31 @@ export function ItemSlot({ stacks = [], size = 32, selected = false }: {
   }, [count, hovered, focused])
   const hide = () => setSlot(active => active?.owner === owner ? null : active)
   useEffect(() => () => setSlot(active => active?.owner === owner ? null : active), [owner, setSlot])
-  const style = { width: size + 4, height: size + 4 }
-  if (!stack) return <span className="item-slot" style={style} aria-hidden="true" />
-  const { item, amount, chance, keep, notes, lines } = stack
+  const item = stack?.item
+  const amount = stack?.amount
+  const chance = stack?.chance
+  const keep = stack?.keep
+  const notes = stack?.notes
+  const lines = stack?.lines
   // The Go hydrator echoes the raw key as the ID for references outside the catalog.
-  const canOpen = stack.canOpen ?? item.id !== item.key
-  const quantity = amount === undefined || (keep && amount <= 0) ? '' : formatAmount(amount, item.kind)
+  const canOpen = stack ? (stack.canOpen ?? item!.id !== item!.key) : false
+  const quantity = !item || amount === undefined || (keep && amount <= 0) ? '' : formatAmount(amount, item.kind)
   const odds = chance !== undefined && chance !== 10000 ? formatChance(chance) : ''
+  const slotNotes = item ? [
+    ...(quantity && (amount !== 1 || item.kind === 'fluid') ? [t('amountNote', { amount: quantity })] : []),
+    ...(odds ? [t('chanceNote', { chance: odds })] : []), ...(keep ? [t('notConsumed')] : []),
+    ...(notes ?? []), ...(count > 1 ? [t('slotChoice', { index: choice + 1, count })] : []),
+  ] : []
+  const syncActiveTooltip = useEffectEvent(() => {
+    if (!item || (!hovered && !focused)) return
+    setSlot(active => active?.owner === owner ? { ...active, item, lines, canOpen, notes: slotNotes } : active)
+  })
+  useEffect(() => syncActiveTooltip(), [item, lines, canOpen, quantity, odds, keep, count, choice, hovered, focused])
+  const style = { width: size + 4, height: size + 4 }
+  if (!stack || !item) return <span className="item-slot" style={style} aria-hidden="true" />
   const label = [item.plainName, quantity, keep ? t('notConsumed') : '', odds].filter(Boolean).join(' · ')
   const show = (x: number, y: number, anchor: HTMLAnchorElement) => setSlot({
-    owner, item, lines, x, y, canOpen, portal: anchor.closest<HTMLDialogElement>('dialog[open]') ?? undefined, notes: [
-      ...(quantity && (amount !== 1 || item.kind === 'fluid') ? [t('amountNote', { amount: quantity })] : []),
-      ...(odds ? [t('chanceNote', { chance: odds })] : []), ...(keep ? [t('notConsumed')] : []),
-      ...(notes ?? []), ...(count > 1 ? [t('slotChoice', { index: choice + 1, count })] : []),
-    ],
+    owner, item, lines, x, y, canOpen, portal: anchor.closest<HTMLDialogElement>('dialog[open]') ?? undefined, notes: slotNotes,
   })
   const path = itemPath(item.id, 'produce')
   return (

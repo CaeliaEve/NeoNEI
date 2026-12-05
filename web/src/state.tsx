@@ -266,8 +266,10 @@ export function CatalogProvider({ catalogId, meta, children }: { catalogId: stri
     return () => window.removeEventListener('keydown', listener)
   }, [])
   const clearHover = useEffectEvent(() => { setSlot(null); setHovered(null) })
-  const locationKey = location.pathname + location.search
-  useEffect(() => clearHover(), [locationKey, catalogId])
+  const hoverParams = new URLSearchParams(location.search)
+  hoverParams.delete('browserPage')
+  const hoverLocationKey = hoverParams.size ? `${location.pathname}?${hoverParams}` : location.pathname
+  useEffect(() => clearHover(), [hoverLocationKey, catalogId])
 
   return (
     <Catalog.Provider value={{

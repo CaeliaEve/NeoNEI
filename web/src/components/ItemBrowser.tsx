@@ -1,19 +1,55 @@
-import { useEffect, useEffectEvent, useRef, useState } from 'react'
+import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from 'react'
 import { api } from '../api/client'
-import type { ItemSort, Kind, Meta } from '../api/types'
+import type { ItemPage, ItemSort, Kind, Meta } from '../api/types'
 import { pageNumber } from '../routes'
-import { useCatalog, useDebounced, useResource, useText } from '../state'
-import { ItemGrid, lastPage, Pager, QueryState } from './Ui'
+import { useCatalog, useDebounced, useText } from '../state'
+import { clampPageInput, ItemGrid, lastPage } from './Ui'
 
 const browserTokens = (input: string): string[] => input.match(/\S+/gu) ?? []
 const exclusion = /^-[\p{L}\p{Nd}\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u
 const trailingMod = /(?:^|\s)@([^\s]*)$/
+const useBrowserLayoutEffect = typeof document === 'undefined' ? useEffect : useLayoutEffect
+
+const MAX_CACHE = 48
+const pageCache = new Map<string, ItemPage>()
+
+function getCachedPage(key: string): ItemPage | undefined {
+  const hit = pageCache.get(key)
+  if (!hit) return undefined
+  pageCache.delete(key)
+  pageCache.set(key, hit)
+  return hit
+}
+
+function putCachedPage(key: string, data: ItemPage) {
+  pageCache.delete(key)
+  pageCache.set(key, data)
+  if (pageCache.size > MAX_CACHE) {
+    const oldest = pageCache.keys().next().value
+    if (oldest !== undefined) pageCache.delete(oldest)
+  }
+}
+
+export function clearBrowserCache() {
+  pageCache.clear()
+}
 
 export function computeBrowserLimit(width: number, height: number): number {
   if (width <= 0 || height <= 0) return 60
   const cols = Math.max(4, Math.floor((width - 8) / 38))
   const rows = Math.max(5, Math.floor((height - 8) / 38))
   return Math.min(200, Math.max(40, cols * rows))
+}
+
+export function stepNeiPage(page: number, last: number, delta: number): number {
+  if (last <= 1) return 1
+  const current = Math.max(1, Math.min(last, page))
+  return ((((current - 1 + delta) % last) + last) % last) + 1
+}
+
+export function anchorPage(page: number, oldLimit: number, newLimit: number): number {
+  if (oldLimit <= 0 || newLimit <= 0 || page <= 1) return 1
+  return Math.floor(((page - 1) * oldLimit) / newLimit) + 1
 }
 
 export function matchModSuggestions(input: string, mods: Meta['mods'], limit = 8) {
@@ -63,15 +99,25 @@ export function ItemBrowser({ drawerOpen, onDrawerClose }: { drawerOpen?: boolea
   const { catalogId, lang, meta, query, updateQuery, searchOpen } = useCatalog()
   const t = useText()
   const grid = useRef<HTMLDivElement>(null)
+  const pagerRef = useRef<HTMLDivElement>(null)
   const search = useRef<HTMLDivElement>(null)
   const field = useRef<HTMLInputElement>(null)
   const help = useRef<HTMLButtonElement>(null)
   const wheelAt = useRef(-Infinity)
+  const wheelAccum = useRef(0)
+  const cancelEdit = useRef(false)
   const [limit, setLimit] = useState(60)
+  const [layoutReady, setLayoutReady] = useState(typeof document === 'undefined')
+  const [editingPage, setEditingPage] = useState(false)
+  const [pageDraft, setPageDraft] = useState('1')
   const [syntaxOpen, setSyntaxOpen] = useState(false)
   const [focused, setFocused] = useState(false)
   const [highlight, setHighlight] = useState(0)
   const [dismissed, setDismissed] = useState(false)
+  const [fetched, setFetched] = useState<{ key: string; data?: ItemPage; error?: Error }>()
+  const [retained, setRetained] = useState<{ scope: string; data: ItemPage }>()
+  const [attempt, setAttempt] = useState(0)
+
   const raw = query.get('bq') ?? ''
   const settled = useDebounced(raw)
   const waiting = raw !== settled
@@ -86,49 +132,131 @@ export function ItemBrowser({ drawerOpen, onDrawerClose }: { drawerOpen?: boolea
   const sortRaw = query.get('sort')
   const sort: ItemSort = sortRaw === 'nei' || sortRaw === 'relevance' ? sortRaw : ''
   const page = pageNumber(query.get('browserPage'))
-  const scope = ['browser', q, exclude, mod, ore, kind, sort, lang]
-  const result = useResource(waiting ? null : [...scope, page, limit],
-    signal => api.items({ q, exclude, mod, ore, kind, sort, page, lang, limit }, signal), catalogId, scope)
-  const browserPage = result.data ?? result.previousData
-  const onPage = (next: number, replace = false) => updateQuery({ browserPage: next === 1 ? null : next }, replace)
-  const clampResultPage = useEffectEvent(() => {
-    if (result.data && result.data.page > lastPage(result.data)) onPage(lastPage(result.data), true)
+
+  // Always replace history state so flipping NEI pages never pollutes the Back stack.
+  const onPage = (next: number) => updateQuery({ browserPage: next === 1 ? null : next }, true)
+  const filterScope = catalogId && !waiting ? JSON.stringify([catalogId, q, exclude, mod, ore, kind, sort, lang]) : ''
+  const keyFor = (targetPage: number) => filterScope ? `${filterScope}:${limit}:${targetPage}` : ''
+  const pageKey = layoutReady ? keyFor(page) : ''
+  const cached = pageKey ? getCachedPage(pageKey) : undefined
+  const activeData = cached ?? (fetched?.key === pageKey ? fetched.data : undefined)
+  const activeError = !cached && fetched?.key === pageKey ? fetched.error : undefined
+  // Keep the last rendered page visible during uncached flips or resizes so the grid never flashes blank.
+  const displayed = activeData ?? (retained?.scope === filterScope ? retained.data : undefined)
+  const total = displayed?.total ?? 0
+  const last = displayed ? lastPage({ page, limit, total }) : 1
+  const currentPage = Math.min(page, last)
+  const loading = !!pageKey && !activeData && !activeError
+
+  useEffect(() => {
+    if (!activeData || !filterScope) return
+    setRetained(prev => prev?.scope === filterScope && prev.data === activeData ? prev : { scope: filterScope, data: activeData })
+  }, [activeData, filterScope])
+
+  // Measure grid synchronously before first paint so initial fetch uses the exact viewport limit.
+  const applyMeasuredSize = useEffectEvent((initial: boolean) => {
+    const el = grid.current
+    if (!el) return
+    const width = el.clientWidth, height = el.clientHeight
+    if (width > 0 && height > 0) {
+      const nextLimit = computeBrowserLimit(width, height)
+      if (nextLimit !== limit) {
+        if (!initial) {
+          const nextPage = anchorPage(page, limit, nextLimit)
+          if (nextPage !== page) onPage(nextPage)
+        }
+        setLimit(nextLimit)
+      }
+    }
+    if (initial) setLayoutReady(true)
   })
-  useEffect(() => clampResultPage(), [result.data])
+  useBrowserLayoutEffect(() => { applyMeasuredSize(true) }, [])
   useEffect(() => {
     const el = grid.current
     if (!el || typeof ResizeObserver === 'undefined') return
     let timer: ReturnType<typeof setTimeout>
     const observer = new ResizeObserver(() => {
       clearTimeout(timer)
-      timer = setTimeout(() => {
-        const { width, height } = el.getBoundingClientRect()
-        if (width > 0 && height > 0) setLimit(computeBrowserLimit(width - 2, height - 2))
-      }, 150)
+      timer = setTimeout(() => applyMeasuredSize(false), 120)
     })
-    observer.observe(el, { box: 'border-box' })
+    observer.observe(el)
     return () => { observer.disconnect(); clearTimeout(timer) }
   }, [])
+
+  // Fetch current page only on cache miss.
+  useEffect(() => {
+    if (!pageKey || getCachedPage(pageKey)) return
+    const controller = new AbortController()
+    api.items({ q, exclude, mod, ore, kind, sort, page, lang, limit }, controller.signal).then(
+      data => {
+        if (controller.signal.aborted) return
+        putCachedPage(pageKey, data)
+        setFetched({ key: pageKey, data })
+      },
+      error => {
+        if (controller.signal.aborted) return
+        setFetched({ key: pageKey, error: error instanceof Error ? error : new Error(String(error)) })
+      },
+    )
+    return () => controller.abort()
+  }, [pageKey, attempt]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Clamp out-of-range page URL silently once real total is known.
+  const clampResultPage = useEffectEvent(() => {
+    if (activeData && activeData.page > lastPage(activeData)) onPage(lastPage(activeData))
+  })
+  useEffect(() => clampResultPage(), [activeData])
+
+  // Silently prefetch adjacent NEI pages (+1 and -1 with wrap-around) for 0ms instant flips.
+  useEffect(() => {
+    if (!pageKey || !activeData || waiting) return
+    const totalPages = lastPage(activeData)
+    if (totalPages <= 1) return
+    const targets = [...new Set([stepNeiPage(page, totalPages, 1), stepNeiPage(page, totalPages, -1)])]
+      .filter(target => target !== page && !getCachedPage(keyFor(target)))
+    if (!targets.length) return
+    const controller = new AbortController()
+    for (const target of targets) {
+      const targetKey = keyFor(target)
+      void api.items({ q, exclude, mod, ore, kind, sort, page: target, lang, limit }, controller.signal)
+        .then(data => { if (!controller.signal.aborted) putCachedPage(targetKey, data) })
+        .catch(() => { /* Prefetch is best-effort. */ })
+    }
+    return () => controller.abort()
+  }, [pageKey, activeData, waiting]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  const stepBy = useEffectEvent((delta: number) => {
+    if (!displayed || last <= 1) return
+    setEditingPage(false)
+    onPage(stepNeiPage(currentPage, last, delta))
+  })
+
   const wheelPage = useEffectEvent((event: WheelEvent, el: HTMLDivElement) => {
-    const data = result.data
-    if (!event.deltaY || event.ctrlKey || !data || el.scrollHeight > el.clientHeight + 2) return
-    const last = lastPage(data)
-    if (last <= 1) return
-    const next = Math.max(1, Math.min(last, data.page + Math.sign(event.deltaY)))
-    if (next === data.page) return
+    if (!event.deltaY || event.ctrlKey || !displayed || last <= 1) return
+    // On narrow scrollable drawers, let native vertical scrolling work.
+    if (el === grid.current && el.scrollHeight > el.clientHeight + 2) return
     event.preventDefault()
     const now = performance.now()
-    if (now - wheelAt.current < 140) return
+    if (now - wheelAt.current < 70) return
+    const delta = event.deltaMode === 1 ? event.deltaY * 32 : event.deltaY
+    if (Math.sign(delta) !== Math.sign(wheelAccum.current)) wheelAccum.current = 0
+    wheelAccum.current += delta
+    if (Math.abs(wheelAccum.current) < 32) return
+    const direction = Math.sign(wheelAccum.current)
+    wheelAccum.current = 0
     wheelAt.current = now
-    onPage(next)
+    stepBy(direction * (event.shiftKey ? 10 : 1))
   })
   useEffect(() => {
-    const el = grid.current
-    if (!el) return
-    const listener = (event: WheelEvent) => wheelPage(event, el)
-    el.addEventListener('wheel', listener, { passive: false })
-    return () => el.removeEventListener('wheel', listener)
+    const targets = [grid.current, pagerRef.current].filter((el): el is HTMLDivElement => !!el)
+    const cleanups = targets.map(el => {
+      const listener = (event: WheelEvent) => wheelPage(event, el)
+      el.addEventListener('wheel', listener, { passive: false })
+      return () => el.removeEventListener('wheel', listener)
+    })
+    return () => cleanups.forEach(release => release())
   }, [])
+
   useEffect(() => {
     if (!syntaxOpen) return
     const outside = (event: PointerEvent) => {
@@ -149,6 +277,7 @@ export function ItemBrowser({ drawerOpen, onDrawerClose }: { drawerOpen?: boolea
   useEffect(() => {
     if (searchOpen || !drawerOpen && grid.current?.getClientRects().length === 0) setSyntaxOpen(false)
   }, [drawerOpen, searchOpen])
+
   const filter = (key: string, value: string) => updateQuery({ [key]: value, browserPage: null }, true)
   const chips = [...(ore ? [`#${ore}`] : []), ...exclude.map(term => `-${term}`)]
   const suggestions = focused && !dismissed && !syntaxOpen ? matchModSuggestions(raw, mods) : []
@@ -159,12 +288,18 @@ export function ItemBrowser({ drawerOpen, onDrawerClose }: { drawerOpen?: boolea
     setHighlight(0)
     field.current?.focus()
   }
+  const commitPageDraft = (rawDraft: string) => {
+    const next = clampPageInput(rawDraft, currentPage, last)
+    setEditingPage(false)
+    if (next !== currentPage) onPage(next)
+  }
+
   return (
     <aside id="items-drawer" className="nei-panel item-browser" aria-label={t('browser')}
       data-drawer-open={drawerOpen || undefined} role={drawerOpen ? 'dialog' : undefined} aria-modal={drawerOpen || undefined}>
       <div className="browser-heading">
         <h2>{t('browser')}</h2>
-        <span>{browserPage ? t('entries', { count: browserPage.total.toLocaleString() }) : t('neiIndex')}</span>
+        <span>{displayed ? t('entries', { count: displayed.total.toLocaleString() }) : t('neiIndex')}</span>
         {drawerOpen && <button className="nei-button mini drawer-close" aria-label={t('close')} onClick={onDrawerClose}>×</button>}
       </div>
       <div className="browser-search" ref={search}>
@@ -225,14 +360,48 @@ export function ItemBrowser({ drawerOpen, onDrawerClose }: { drawerOpen?: boolea
           <option value="">{t('auto')}</option><option value="nei">{t('neiOrder')}</option><option value="relevance">{t('relevance')}</option>
         </select>
       </div>
-      <div className="browser-slots" ref={grid}>
-        <QueryState result={result} empty={waiting ? t('searching') : !catalogId ? t('waiting')
-          : result.data?.items.length === 0 ? t('noItems') : undefined}>
-          {result.data && <ItemGrid items={result.data.items} />}
-        </QueryState>
+      <div className="nei-browser-pager" ref={pagerRef}>
+        <button className="nei-button mini" aria-label={t('previousPage')} title={t('prevPageHint')}
+          disabled={!displayed || last <= 1} onClick={event => stepBy(event.shiftKey ? -10 : -1)}>‹</button>
+        {editingPage ? (
+          <input type="number" className="pager-input nei-page-input" min={1} max={last} autoFocus
+            aria-label={t('pageNumber')} value={pageDraft}
+            onFocus={event => event.currentTarget.select()}
+            onChange={event => setPageDraft(event.target.value)}
+            onKeyDown={event => {
+              if (event.key === 'Enter') { event.preventDefault(); commitPageDraft(event.currentTarget.value) }
+              else if (event.key === 'Escape') { event.preventDefault(); cancelEdit.current = true; setEditingPage(false) }
+            }}
+            onBlur={event => {
+              if (cancelEdit.current) { cancelEdit.current = false; return }
+              commitPageDraft(event.currentTarget.value)
+            }} />
+        ) : (
+          <button className="nei-page-display" title={t('jumpPageHint')} disabled={!displayed || last <= 1}
+            aria-live="polite" onClick={() => { cancelEdit.current = false; setPageDraft(String(currentPage)); setEditingPage(true) }}>
+            {displayed ? `${currentPage} / ${last}` : '— / —'}
+          </button>
+        )}
+        <button className="nei-button mini" aria-label={t('nextPage')} title={t('nextPageHint')}
+          disabled={!displayed || last <= 1} onClick={event => stepBy(event.shiftKey ? 10 : 1)}>›</button>
       </div>
-      <div className="browser-paging"><Pager data={browserPage && { page, limit, total: browserPage.total }} onPage={onPage} /></div>
-      <p className="browser-legend"><kbd>{t('wheel')}</kbd> {t('wheelPage')} · <kbd title={t('recipes')}>R</kbd>{' '}
+      <div className="browser-slots" ref={grid}>
+        {activeError ? (
+          <div className="panel-message" role="alert">
+            <p>{activeError.message}</p>
+            <button className="nei-button" onClick={() => { setFetched(undefined); setAttempt(n => n + 1) }}>{t('retry')}</button>
+          </div>
+        ) : !catalogId ? (
+          <p className="panel-message">{t('waiting')}</p>
+        ) : waiting && !displayed ? (
+          <p className="panel-message">{t('searching')}</p>
+        ) : displayed ? (
+          displayed.items.length ? <ItemGrid items={displayed.items} byPosition /> : <p className="panel-message">{t('noItems')}</p>
+        ) : loading ? (
+          <p className="panel-message" role="status">{t('loading')}</p>
+        ) : null}
+      </div>
+      <p className="browser-legend"><kbd>{t('wheel')}</kbd> {t('wheelPage')} · <kbd>Shift</kbd> ±10 · <kbd title={t('recipes')}>R</kbd>{' '}
         <kbd title={t('uses')}>U</kbd>{' '}<kbd title={t('bookmark')}>A</kbd></p>
     </aside>
   )

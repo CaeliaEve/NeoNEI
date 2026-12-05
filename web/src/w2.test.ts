@@ -7,7 +7,7 @@ import {
   adapters, recipeSpecials, voltageTiers, type CategorySummary, type DomainDetail, type IconAnim, type ItemDetail as Item,
   type ItemRecipesPage, type ItemSummary, type RecipeSummary,
 } from './api/types'
-import { ItemBrowser } from './components/ItemBrowser'
+import { clearBrowserCache, ItemBrowser } from './components/ItemBrowser'
 import { ItemSlot } from './components/ItemSlot'
 import { animFrameAt, ItemSprite } from './components/ItemSprite'
 import { SidebarLeft } from './components/SidebarLeft'
@@ -153,6 +153,7 @@ describe('atlas effects', () => {
 
 describe('advanced item browser controls', () => {
   test('shows removable ore and exclude chips and locks inline mod and kind overrides', () => {
+    clearBrowserCache()
     const view = renderWorkbench(createElement(ItemBrowser), 'en_US',
       withQuery('/', { bq: 'anti-matter @gregtech #ingot* -hot $fluid', mod: 'IC2', kind: 'item' }))
     expect(view).toMatch(/<select aria-label="Mod" disabled="">.*<option value="GregTech" selected="">GregTech<\/option>/)
@@ -164,6 +165,22 @@ describe('advanced item browser controls', () => {
     expect(view).not.toContain('class="browser-syntax"')
     const unknown = renderWorkbench(createElement(ItemBrowser), 'en_US', withQuery('/', { bq: '@unlisted' }))
     expect(unknown).toContain('<option value="unlisted" selected="">unlisted</option>')
+  })
+
+  test('places the NEI three-part wrap pager above the slot grid with Shift ±10 hints', () => {
+    clearBrowserCache()
+    const en = renderWorkbench(createElement(ItemBrowser), 'en_US', '/')
+    expect(en.indexOf('class="nei-browser-pager"')).toBeGreaterThan(-1)
+    expect(en.indexOf('class="nei-browser-pager"')).toBeLessThan(en.indexOf('class="browser-slots"'))
+    expect(en).toContain('class="nei-page-display"')
+    expect(en).toContain('title="Previous page (Shift+click: -10, wraps)"')
+    expect(en).toContain('title="Next page (Shift+click: +10, wraps)"')
+    expect(en).toContain('title="Click to jump to page"')
+    expect(en).toContain('<kbd>Shift</kbd> ±10')
+    expect(en).not.toContain('class="browser-paging"')
+    const zh = renderWorkbench(createElement(ItemBrowser), 'zh_CN', '/')
+    expect(zh).toContain('title="上一页（Shift+点击 -10 页，支持首尾循环）"')
+    expect(zh).toContain('title="点击输入页码直达"')
   })
 })
 

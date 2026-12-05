@@ -1,7 +1,7 @@
 import { describe, expect, test, vi } from 'vitest'
 import { api } from './api/client'
 import { adapters, type RecipeSummary } from './api/types'
-import { computeBrowserLimit, matchModSuggestions, parseBrowserQuery, parseModQuery, removeBrowserToken } from './components/ItemBrowser'
+import { anchorPage, computeBrowserLimit, matchModSuggestions, parseBrowserQuery, parseModQuery, removeBrowserToken, stepNeiPage } from './components/ItemBrowser'
 import { atlasStyle, formatAmount, formatChance } from './components/ItemSprite'
 import { parseMcText } from './components/McText'
 import { isWideRecipe, recipeLayout } from './recipes/RecipeCard'
@@ -66,6 +66,24 @@ describe('item browser capacity and suggestions', () => {
     [312, 388, 80], [311, 387, 63],
   ])('fits a %d × %d slot well to %d items', (width, height, limit) => {
     expect(computeBrowserLimit(width, height)).toBe(limit)
+  })
+
+  test('wraps NEI browser pages across both ends including Shift ±10 jumps', () => {
+    expect(stepNeiPage(1, 50, -1)).toBe(50)
+    expect(stepNeiPage(50, 50, 1)).toBe(1)
+    expect(stepNeiPage(1, 50, -10)).toBe(41)
+    expect(stepNeiPage(45, 50, 10)).toBe(5)
+    expect(stepNeiPage(2, 3, -10)).toBe(1)
+    expect(stepNeiPage(1, 1, 1)).toBe(1)
+    expect(stepNeiPage(99, 10, 1)).toBe(1)
+  })
+
+  test('preserves the first visible item offset when viewport resize changes page capacity', () => {
+    expect(anchorPage(1, 120, 60)).toBe(1)
+    expect(anchorPage(2, 120, 60)).toBe(3)
+    expect(anchorPage(3, 60, 120)).toBe(2)
+    expect(anchorPage(4, 120, 96)).toBe(4)
+    expect(anchorPage(3, 0, 120)).toBe(1)
   })
 
   const mods = [

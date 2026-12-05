@@ -134,10 +134,10 @@ export function RecipeToolbar({ data, onPage }: { data?: Paging; onPage: (page: 
   </div>
 }
 
-export function ItemGrid({ items }: { items: ItemSummary[] }) {
+export function ItemGrid({ items, byPosition = false }: { items: ItemSummary[]; byPosition?: boolean }) {
   const { route } = useCatalog()
-  return <div className="slot-grid">{items.map(item => (
-    <ItemSlot key={item.id} stacks={[{ item }]} selected={route.name === 'item' && route.id === item.id} />
+  return <div className="slot-grid">{items.map((item, index) => (
+    <ItemSlot key={byPosition ? index : item.id} stacks={[{ item }]} selected={route.name === 'item' && route.id === item.id} />
   ))}</div>
 }
 
