@@ -10,6 +10,7 @@ import {
 import { clearBrowserCache, ItemBrowser } from './components/ItemBrowser'
 import { ItemSlot } from './components/ItemSlot'
 import { ItemSprite } from './components/ItemSprite'
+import { SettingsDialog } from './components/SettingsDialog'
 import { SidebarLeft } from './components/SidebarLeft'
 import { animFrameAt, animFrameIndexAt, playSprite, spriteTimeline } from './components/spriteAnimation'
 import { changeRecipeTier, clampPageInput, ItemGrid, Pager, parseRecipeFilters, RecipeFilters, resetRecipeFilters } from './components/Ui'
@@ -24,7 +25,7 @@ import { RecipeCard, recipeDomainLink } from './recipes/RecipeCard'
 import { PropertyList } from './recipes/parts'
 import { withQuery } from './routes'
 import * as state from './state'
-import { CatalogProvider, toItemSummary } from './state'
+import { CatalogProvider, parseImportedBookmarks, toItemSummary } from './state'
 import { CategoryIndex, CategoryView, filterCategories } from './views/CategoryView'
 import { ItemDetail } from './views/ItemDetail'
 import { defaultPlanOptions, emptyPlanChoices, fitsVoltage, hasPositiveYield, makePlanRequest, setRecipeOverride, toggleBaseItem } from './views/planner'
@@ -161,9 +162,13 @@ describe('atlas effects', () => {
   test('defaults to reduced motion and honors a saved boolean override', () => {
     reducedMotion(true)
     storedAnimations('"true"')
-    expect(renderWorkbench(createElement(App))).toContain('aria-pressed="false" title="Toggle texture animations">✦ FX Off')
+    const offView = renderWorkbench(createElement(App))
+    expect(offView).toContain('aria-pressed="false" title="Toggle texture animations">✦ On</button>')
+    expect(offView).toContain('aria-pressed="true" title="Toggle texture animations">Off</button>')
     storedAnimations('true')
-    expect(renderWorkbench(createElement(App))).toContain('aria-pressed="true" title="Toggle texture animations">✦ FX On')
+    const onView = renderWorkbench(createElement(App))
+    expect(onView).toContain('aria-pressed="true" title="Toggle texture animations">✦ On</button>')
+    expect(onView).toContain('aria-pressed="false" title="Toggle texture animations">Off</button>')
   })
 
   test('renders batched canvas grids without per-slot DOM sprites while keeping links and missing fallbacks', () => {
@@ -451,13 +456,67 @@ describe('narrow workbench drawers', () => {
     expect(updateWorkbenchDrawer(nav, { ...home, path: '/plan' })).toBeNull()
   })
 
-  test('connects topbar controls to the existing navigation and item browser panels', () => {
+  test('connects mobile controls to the existing navigation and item browser panels', () => {
     const view = renderWorkbench(createElement(App))
+    expect(view).not.toContain('class="topbar"')
+    expect(view).toContain('class="creative-tab-bar"')
     expect(view).toContain('aria-controls="navigation-drawer" aria-expanded="false">☰ Menu</button>')
     expect(view).toContain('aria-controls="items-drawer" aria-expanded="false">▦ Items</button>')
     expect(view).toContain('id="navigation-drawer" class="nei-panel sidebar"')
     expect(view).toContain('id="items-drawer" class="nei-panel item-browser"')
+    expect(view).toContain('id="nei-settings" class="nei-panel settings-dialog"')
     expect(view).not.toContain('drawer-backdrop')
+  })
+})
+
+describe('creative tabs and NEI settings', () => {
+  test('validates and deduplicates imported bookmark payloads in both array and object formats', () => {
+    const raw = {
+      bookmarks: [
+        { id: 'i_1', name: '§6Iron', plainName: 'Iron', kind: 'item', modId: 'minecraft', iconAtlas: 0, iconX: 64, iconY: 0 },
+        { id: 'i_1', name: 'Duplicate', plainName: 'Duplicate' },
+        { id: 'f_2', name: 'Water', kind: 'fluid' },
+        { id: '', name: 'EmptyId' },
+        { id: 'i_noname' },
+        null,
+      ],
+    }
+    expect(parseImportedBookmarks(raw)).toEqual([
+      {
+        id: 'i_1', name: '§6Iron', plainName: 'Iron', kind: 'item', key: undefined, registry: undefined,
+        modId: 'minecraft', iconAtlas: 0, iconX: 64, iconY: 0, hasEffect: undefined, catalogId: undefined, locale: undefined,
+      },
+      {
+        id: 'f_2', name: 'Water', plainName: 'Water', kind: 'fluid', key: undefined, registry: undefined,
+        modId: undefined, iconAtlas: null, iconX: null, iconY: null, hasEffect: undefined, catalogId: undefined, locale: undefined,
+      },
+    ])
+    expect(parseImportedBookmarks([{ id: 'i_3', plainName: 'Tin' }])).toHaveLength(1)
+    expect(parseImportedBookmarks({ invalid: true })).toBeNull()
+    expect(parseImportedBookmarks('nope')).toBeNull()
+  })
+
+  test('renders the fused creative tab active state and localized three-section settings dialog', () => {
+    const app = renderWorkbench(createElement(App), 'en_US', '/categories')
+    expect(app).toMatch(/aria-current="page"[^>]*class="creative-tab"/)
+    expect(app).toContain('class="sidebar-footer"')
+    expect(app).toContain('NEI Options')
+
+    const sidebarZh = renderWorkbench(createElement(SidebarLeft), 'zh_CN', '/categories')
+    expect(sidebarZh).toContain('NEI 选项')
+    expect(sidebarZh).toContain('class="wordmark sidebar-brand"')
+
+    const storage: Record<string, unknown> = { 'neonei.invertWheel': true, 'neonei.showStatusBar': true }
+    vi.stubGlobal('localStorage', { getItem: (key: string) => Object.hasOwn(storage, key) ? JSON.stringify(storage[key]) : null })
+    const dialogZh = renderWorkbench(createElement(SettingsDialog, {
+      dark: true, setDark: vi.fn(), catalogId: 'snap-2026', offline: false, ready: true,
+    }), 'zh_CN')
+    for (const label of ['工作台设置', '显示与外观', '交互与操作习惯', '本地数据与图鉴信息', '导出书签 JSON', '导入书签', '恢复默认']) {
+      expect(dialogZh).toContain(label)
+    }
+    expect(dialogZh).toContain('aria-pressed="true">反转</button>')
+    expect(dialogZh).toContain('aria-pressed="true">常驻显示</button>')
+    expect(dialogZh).toContain('snap-2026')
   })
 })
 

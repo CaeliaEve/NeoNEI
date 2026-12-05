@@ -4,10 +4,11 @@ import { GlobalSearch } from './components/GlobalSearch'
 import { ItemBrowser } from './components/ItemBrowser'
 import { ItemSlot } from './components/ItemSlot'
 import { McTooltip } from './components/McTooltip'
+import { GearIcon, SettingsDialog } from './components/SettingsDialog'
 import { PrimaryNav, SidebarLeft } from './components/SidebarLeft'
 import { Link, PanelTitle } from './components/Ui'
 import { domainPath, withQuery } from './routes'
-import { CatalogProvider, readStorage, toItemSummary, useCatalog, useLocaleControl, useResource, useText, writeStorage } from './state'
+import { CatalogProvider, readStorage, toItemSummary, useCatalog, useResource, useText, writeStorage } from './state'
 import { CategoryIndex, CategoryView } from './views/CategoryView'
 import { ItemDetail } from './views/ItemDetail'
 import { OreGroupIndex, OreGroupView } from './views/OreGroupView'
@@ -35,7 +36,7 @@ export function updateWorkbenchDrawer(current: DrawerState, { path, narrow, togg
 const homeDomains = ['structures', 'gt_oreveins', 'gt_materials', 'gt_circuits', 'tc4_research', 'tconstruct_materials', 'mobs_drops'] as const
 
 function Overview() {
-  const { catalogId, meta, query, recent, bookmarks, setSearchOpen } = useCatalog()
+  const { catalogId, meta, query, recent, bookmarks } = useCatalog()
   const t = useText()
   const stats = [
     ['items', '/categories'], ['fluids', withQuery('/', { kind: 'fluid', lang: query.get('lang') })],
@@ -43,10 +44,7 @@ function Overview() {
   ] as const
   const resume = (recent.length ? recent : bookmarks).slice(0, 16)
   return <>
-    <header className="workbench-heading">
-      <h1>{t('workbenchHome')}</h1>
-      <button className="nei-button" onClick={() => setSearchOpen(true)}>{t('catalogSearch')} <kbd>Ctrl+K</kbd></button>
-    </header>
+    <h1>{t('workbenchHome')}</h1>
     <div className="workbench-stats">{stats.map(([label, to]) => (
       <Link key={label} to={to} preserve={label !== 'fluids'} className="nei-button">
         <span>{t(label === 'domains' ? 'navDomains' : label)}</span><strong>{meta?.counts[label].toLocaleString() ?? '—'}</strong>
@@ -100,17 +98,17 @@ function Workbench({ dark, setDark, catalogId, offline, ready, metaError, retryM
   dark: boolean; setDark: (dark: boolean) => void; catalogId: string; offline: boolean; ready: boolean
   metaError?: string; retryMeta?: () => void
 }) {
-  const { lang, query, route, searchOpen, setSearchOpen, setSlot, animations, setAnimations, leftCollapsed } = useCatalog()
+  const { query, route, searchOpen, setSearchOpen, settingsOpen, setSettingsOpen, setSlot, leftCollapsed, showStatusBar } = useCatalog()
   const t = useText()
-  const { setLang, locales } = useLocaleControl()
   const status = offline ? t(catalogId ? 'connectionLost' : 'unavailable')
     : !ready ? t('connecting') : t('catalog', { id: catalogId })
   const error = offline ? t('retrying') : metaError
+  const statusBarVisible = showStatusBar || offline || !ready || !!metaError
   const path = location.pathname
   const drawerPath = route.name === 'item' ? `${path}?${query.get('direction') ?? ''}` : path
   const narrow = useSyncExternalStore(subscribeToNarrowScreen, isNarrowScreen, () => false)
   const [openDrawer, setOpenDrawer] = useState<DrawerState>(null)
-  const drawerContext = { path: drawerPath, narrow: narrow && !searchOpen }
+  const drawerContext = { path: drawerPath, narrow: narrow && !searchOpen && !settingsOpen }
   const drawer = updateWorkbenchDrawer(openDrawer, drawerContext)
   const toggleDrawer = (toggle: DrawerId, focusSearch = false) =>
     setOpenDrawer(current => updateWorkbenchDrawer(current, { ...drawerContext, toggle, focusSearch }))
@@ -130,7 +128,7 @@ function Workbench({ dark, setDark, catalogId, offline, ready, metaError, retryM
     }
   }, [drawer])
   const onWorkbenchKey = useEffectEvent((event: KeyboardEvent) => {
-    if (event.defaultPrevented || event.isComposing || searchOpen) return
+    if (event.defaultPrevented || event.isComposing || searchOpen || settingsOpen) return
     if (event.key === 'Escape' && drawer) {
       event.preventDefault()
       closeDrawer()
@@ -148,40 +146,55 @@ function Workbench({ dark, setDark, catalogId, offline, ready, metaError, retryM
     return () => window.removeEventListener('keydown', listener)
   }, [])
   useEffect(() => { window.scrollTo({ top: 0, behavior: 'instant' }) }, [path])
+  const wordmark = <Link className="wordmark" to="/" aria-label={`NeoNEI · ${t('inventory')}`}>
+    <span className="brand-icon" aria-hidden="true">▦</span><span>Neo<span>NEI</span></span>
+  </Link>
   return <>
-    <header className="topbar" inert={!!drawer}>
-      <Link className="wordmark" to="/" aria-label={`NeoNEI · ${t('inventory')}`}><span className="brand-icon" aria-hidden="true">▦</span><span>Neo<span>NEI</span></span></Link>
-      <PrimaryNav />
-      <div className="top-controls">
+    <header className="mobile-bar nei-panel" inert={!!drawer}>
+      {wordmark}
+      <div className="mobile-controls">
         {([['navigation-drawer', 'menuDrawer'], ['items-drawer', 'itemsDrawer']] as const).map(([id, label]) => (
-          <button key={id} className="nei-button drawer-toggle" aria-controls={id} aria-expanded={drawer?.id === id}
+          <button key={id} type="button" className="nei-button drawer-toggle" aria-controls={id} aria-expanded={drawer?.id === id}
             onClick={() => toggleDrawer(id)}>{t(label)}</button>
         ))}
-        <button className="nei-button top-search" onClick={() => setSearchOpen(true)}>{t('search')} <kbd>Ctrl+K</kbd></button>
-        <div className="locale-toggle" role="group" aria-label={t('language')}>
-          {([['zh_CN', '中文'], ['en_US', 'EN']] as const).map(([locale, label]) => <button key={locale}
-            className={`nei-button${lang === locale ? ' selected' : ''}`} aria-label={locale} aria-pressed={lang === locale}
-            disabled={!locales.includes(locale)} onClick={() => setLang(locale)}>{label}</button>)}
-        </div>
-        <button className="nei-button theme-button" aria-pressed={dark} onClick={() => setDark(!dark)}>
-          <span aria-hidden="true">{dark ? '☀' : '◒'}</span> {t(dark ? 'dark' : 'classic')}
-        </button>
-        <button className={`nei-button${animations ? ' selected' : ''}`} aria-pressed={animations}
-          title={t('toggleAnimations')} onClick={() => setAnimations(!animations)}>{t(animations ? 'animationsOn' : 'animationsOff')}</button>
+        <button type="button" className="nei-button" aria-haspopup="dialog" aria-label={t('catalogSearch')}
+          onClick={() => { setSlot(null); setSearchOpen(true) }}>⌕</button>
+        <button type="button" className="nei-button" aria-haspopup="dialog" aria-controls="nei-settings" aria-label={t('settings')}
+          onClick={() => { setSlot(null); setSettingsOpen(true) }}><GearIcon /></button>
       </div>
     </header>
-    <div className="workspace" data-left-collapsed={leftCollapsed}>
+    <div className="workspace" data-left-collapsed={leftCollapsed} data-status-visible={statusBarVisible || undefined}>
       <SidebarLeft drawerOpen={drawer?.id === 'navigation-drawer'} onDrawerClose={closeDrawer} />
-      <main className="nei-panel center-panel" id="catalog-view" inert={!!drawer}><CenterView /></main>
+      <div className="workbench-center" inert={!!drawer}>
+        <div className="creative-tab-bar">
+          <PrimaryNav />
+          <div className="creative-tab-actions">
+            <button type="button" className="nei-button mini catalog-search" aria-haspopup="dialog"
+              onClick={() => { setSlot(null); setSearchOpen(true) }}>
+              {t('search')} <kbd>Ctrl+K</kbd>
+            </button>
+            <button type="button" className="nei-button mini tab-settings-btn" aria-haspopup="dialog" aria-controls="nei-settings"
+              title={`${t('settings')} (,)`} aria-label={t('settings')}
+              onClick={() => { setSlot(null); setSettingsOpen(true) }}>
+              <GearIcon />
+            </button>
+          </div>
+        </div>
+        <main className="nei-panel center-panel" id="catalog-view">
+          <CenterView />
+        </main>
+      </div>
       <ItemBrowser drawerOpen={drawer?.id === 'items-drawer'} onDrawerClose={closeDrawer} />
     </div>
     {drawer && <div className="drawer-backdrop" aria-hidden="true" onClick={closeDrawer} />}
-    <footer className="status-bar" title={error} inert={!!drawer}>
+    {statusBarVisible && <footer className="status-bar" title={error} inert={!!drawer}>
       <span className={`status-lamp${error ? ' offline' : ''}`} aria-hidden="true" />
       <span role="status">{status}{error ? ` · ${error}` : ''}</span>
-      {retryMeta && <button className="nei-button mini" onClick={retryMeta}>{t('retryMeta')}</button>}
-    </footer>
+      {retryMeta && <button type="button" className="nei-button mini" onClick={retryMeta}>{t('retryMeta')}</button>}
+    </footer>}
     <GlobalSearch />
+    <SettingsDialog dark={dark} setDark={setDark} catalogId={catalogId} offline={offline} ready={ready}
+      metaError={metaError} retryMeta={retryMeta} />
     <McTooltip />
   </>
 }

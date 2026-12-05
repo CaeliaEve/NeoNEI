@@ -36,6 +36,44 @@ export interface SavedItem {
   locale?: string
 }
 
+export function parseImportedBookmarks(raw: unknown): SavedItem[] | null {
+  const list = Array.isArray(raw) ? raw
+    : raw && typeof raw === 'object' && Array.isArray((raw as { bookmarks?: unknown }).bookmarks)
+      ? (raw as { bookmarks: unknown[] }).bookmarks : null
+  if (!list) return null
+  const out: SavedItem[] = []
+  const seen = new Set<string>()
+  for (const entry of list) {
+    if (!entry || typeof entry !== 'object') continue
+    const rec = entry as Record<string, unknown>
+    const id = typeof rec.id === 'string' ? rec.id.trim() : ''
+    const name = typeof rec.name === 'string' ? rec.name.trim() : ''
+    const plainName = typeof rec.plainName === 'string' ? rec.plainName.trim() : name
+    if (!id || (!name && !plainName) || seen.has(id)) continue
+    seen.add(id)
+    out.push({
+      id,
+      name: name || plainName,
+      plainName: plainName || name,
+      kind: rec.kind === 'fluid' ? 'fluid' : rec.kind === 'item' ? 'item' : undefined,
+      key: typeof rec.key === 'string' ? rec.key : undefined,
+      registry: typeof rec.registry === 'string' ? rec.registry : undefined,
+      modId: typeof rec.modId === 'string' ? rec.modId : undefined,
+      iconAtlas: typeof rec.iconAtlas === 'number' ? rec.iconAtlas : null,
+      iconX: typeof rec.iconX === 'number' ? rec.iconX : null,
+      iconY: typeof rec.iconY === 'number' ? rec.iconY : null,
+      hasEffect: typeof rec.hasEffect === 'boolean' ? rec.hasEffect : undefined,
+      catalogId: typeof rec.catalogId === 'string' ? rec.catalogId : undefined,
+      locale: typeof rec.locale === 'string' ? rec.locale : undefined,
+    })
+  }
+  return out
+}
+
+export function defaultAnimationsPreference(): boolean {
+  return !(typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches)
+}
+
 export function toItemSummary(saved: SavedItem, catalogId = saved.catalogId): ItemSummary {
   // An atlas coordinate is only meaningful in the snapshot that supplied it.
   const icon = saved.catalogId === catalogId ? saved : undefined
@@ -66,12 +104,17 @@ type AppState = Nav & {
   recent: SavedItem[]
   clearRecent: () => void
   toggleBookmark: (item: SavedItem) => void
+  importBookmarks: (items: SavedItem[]) => number
   visitItem: (item: SavedItem) => void
   currentItem: SavedItem | undefined
   leftCollapsed: boolean
   setLeftCollapsed: (collapsed: boolean) => void
   recipeCols: 1 | 2
   setRecipeCols: (cols: 1 | 2) => void
+  invertWheel: boolean
+  setInvertWheel: (invert: boolean) => void
+  showStatusBar: boolean
+  setShowStatusBar: (show: boolean) => void
   slot: ActiveSlot | null
   setSlot: Dispatch<SetStateAction<ActiveSlot | null>>
   hovered: HoveredItem | null
@@ -80,6 +123,8 @@ type AppState = Nav & {
   setAnimations: (on: boolean) => void
   searchOpen: boolean
   setSearchOpen: (open: boolean) => void
+  settingsOpen: boolean
+  setSettingsOpen: (open: boolean) => void
 }
 const Catalog = createContext<AppState | null>(null)
 export function useCatalogOptional() { return useContext(Catalog) }
@@ -168,13 +213,18 @@ export function CatalogProvider({ catalogId, meta, children }: { catalogId: stri
   const [visitedItem, setVisitedItem] = useState<SavedItem>()
   const [leftCollapsed, setLeftCollapsed] = useState(() => readStorage<unknown>('leftCollapsed', false) === true)
   const [recipeCols, setRecipeCols] = useState<1 | 2>(() => readStorage<unknown>('recipeCols', 2) === 1 ? 1 : 2)
+  const [invertWheel, setInvertWheel] = useState(() => readStorage<unknown>('invertWheel', false) === true)
+  const [showStatusBar, setShowStatusBar] = useState(() => readStorage<unknown>('showStatusBar', false) === true)
   const [slot, setSlot] = useState<ActiveSlot | null>(null)
   const [hovered, setHovered] = useState<HoveredItem | null>(null)
-  const [searchOpen, setSearchOpen] = useState(false)
+  const [openDialog, setOpenDialog] = useState<'search' | 'settings' | null>(null)
+  const searchOpen = openDialog === 'search'
+  const settingsOpen = openDialog === 'settings'
+  const setSearchOpen = (open: boolean) => setOpenDialog(current => open ? 'search' : current === 'search' ? null : current)
+  const setSettingsOpen = (open: boolean) => setOpenDialog(current => open ? 'settings' : current === 'settings' ? null : current)
   const [animations, updateAnimations] = useState(() => {
     const stored = readStorage<unknown>('animations', null)
-    return typeof stored === 'boolean' ? stored
-      : !(typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches)
+    return typeof stored === 'boolean' ? stored : defaultAnimationsPreference()
   })
   const setAnimations = (next: boolean) => {
     updateAnimations(next)
@@ -193,6 +243,17 @@ export function CatalogProvider({ catalogId, meta, children }: { catalogId: stri
     setBookmarks(list => list.some(entry => entry.id === item.id)
       ? list.filter(entry => entry.id !== item.id) : [savedItem(item, catalogId, lang), ...list])
   }
+  const importBookmarks = (items: SavedItem[]) => {
+    const existing = new Set(bookmarks.map(entry => entry.id))
+    const fresh = items.filter(entry => !existing.has(entry.id))
+    if (!fresh.length) return 0
+    setBookmarks(list => {
+      const seen = new Set(list.map(entry => entry.id))
+      const added = items.filter(entry => !seen.has(entry.id))
+      return added.length ? [...added, ...list] : list
+    })
+    return fresh.length
+  }
   const setLang = (next: string) => {
     setPreference(next)
     writeStorage('lang', next)
@@ -203,6 +264,8 @@ export function CatalogProvider({ catalogId, meta, children }: { catalogId: stri
   useEffect(() => writeStorage('recent', recent), [recent])
   useEffect(() => writeStorage('leftCollapsed', leftCollapsed), [leftCollapsed])
   useEffect(() => writeStorage('recipeCols', recipeCols), [recipeCols])
+  useEffect(() => writeStorage('invertWheel', invertWheel), [invertWheel])
+  useEffect(() => writeStorage('showStatusBar', showStatusBar), [showStatusBar])
   const refreshSavedItems = useEffectEvent((signal: AbortSignal) => {
     const ids = [...new Set([...bookmarks, ...recent].filter(entry => needsHydration(entry, catalogId, lang))
       .map(entry => entry.id))].slice(0, 30)
@@ -238,11 +301,21 @@ export function CatalogProvider({ catalogId, meta, children }: { catalogId: stri
     if ((event.ctrlKey || event.metaKey) && !event.altKey && key === 'k') {
       event.preventDefault()
       setSlot(null)
-      setSearchOpen(open => !open)
+      setSearchOpen(!searchOpen)
       return
     }
+    const editable = target?.closest('input, select, textarea, [contenteditable]:not([contenteditable="false"])')
+    if (key === ',' && !event.ctrlKey && !event.metaKey && !event.altKey && !editable && !searchOpen) {
+      if (settingsOpen || !target?.closest('dialog')) {
+        event.preventDefault()
+        setSlot(null)
+        setSettingsOpen(!settingsOpen)
+        return
+      }
+    }
+    if (settingsOpen) return
     const fromStructure = hovered && /^[ruap]$/.test(key) && target?.closest('.structure-controls')
-    if (!fromStructure && target?.closest('input, select, textarea, dialog, [contenteditable]:not([contenteditable="false"])')) return
+    if (!fromStructure && (editable || target?.closest('dialog'))) return
     if (event.ctrlKey || event.metaKey || event.altKey || searchOpen) return
     const item = hovered?.item ?? (slot ? (slot.canOpen ? slot.item : undefined) : currentItem ?? (itemId ? { id: itemId } : undefined))
     switch (key) {
@@ -273,8 +346,9 @@ export function CatalogProvider({ catalogId, meta, children }: { catalogId: stri
 
   return (
     <Catalog.Provider value={{
-      ...nav, catalogId, meta, lang, bookmarks, recent, toggleBookmark, visitItem, currentItem, slot, setSlot, hovered, setHovered,
-      searchOpen, setSearchOpen, animations, setAnimations, leftCollapsed, setLeftCollapsed, recipeCols, setRecipeCols,
+      ...nav, catalogId, meta, lang, bookmarks, recent, toggleBookmark, importBookmarks, visitItem, currentItem, slot, setSlot, hovered, setHovered,
+      searchOpen, setSearchOpen, settingsOpen, setSettingsOpen, animations, setAnimations, leftCollapsed, setLeftCollapsed,
+      recipeCols, setRecipeCols, invertWheel, setInvertWheel, showStatusBar, setShowStatusBar,
       clearRecent: () => setRecent([]),
     }}>
       <LocaleControl.Provider value={{ setLang, locales }}>{children}</LocaleControl.Provider>

@@ -155,7 +155,7 @@ export function removeBrowserToken(input: string, token: string) {
 }
 
 export function ItemBrowser({ drawerOpen, onDrawerClose }: { drawerOpen?: boolean; onDrawerClose?: () => void }) {
-  const { catalogId, lang, meta, query, updateQuery, searchOpen } = useCatalog()
+  const { catalogId, lang, meta, query, updateQuery, searchOpen, invertWheel } = useCatalog()
   const t = useText()
   const panelRef = useRef<HTMLElement>(null)
   const grid = useRef<HTMLDivElement>(null)
@@ -345,7 +345,7 @@ export function ItemBrowser({ drawerOpen, onDrawerClose }: { drawerOpen?: boolea
     if (slotBox && target && slotBox.contains(target) && slotBox.scrollHeight > slotBox.clientHeight + 2) return
     event.preventDefault()
     const delta = consumeWheelStep(event, wheelState.current, performance.now())
-    if (delta) stepBy(delta)
+    if (delta) stepBy(invertWheel ? -delta : delta)
   })
   useEffect(() => {
     const panel = panelRef.current
