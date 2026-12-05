@@ -1,7 +1,7 @@
 import type { ComponentType } from 'react'
 import { api } from '../api/client'
 import { McText } from '../components/McText'
-import { Link, Pager, PanelTitle, QueryState } from '../components/Ui'
+import { BreadcrumbBar, Link, Pager, PanelTitle, QueryState } from '../components/Ui'
 import { GtCircuits, GtMaterials, GtOreVeins, GtSmallOres, GtUndergroundFluids } from '../domains/GtDomains'
 import { Crops, GeneticsMutations, GeneticsSpecies, MobDrops, TcAspects, TcResearch, TConstructMaterials } from '../domains/MagicBioDomains'
 import { StructureView } from '../domains/StructureView'
@@ -44,7 +44,9 @@ export function DomainList({ domain }: { domain: string }) {
     signal => api.domain(domain, { page, lang, item, q }, signal), catalogId)
   const filter = useResource(item ? ['item', item, lang] : null, signal => api.item(item, lang, signal), catalogId)
   return <>
-    <Link to="/domains" className="back-link">‹ {t('domains')}</Link>
+    <BreadcrumbBar backTo="/domains" backLabel={t('domains')}
+      crumbs={[{ label: t('domains'), to: '/domains' }, { label: domainName(t, domain) }]}
+      right={result.data && t('entries', { count: result.data.total.toLocaleString() })} />
     <PanelTitle section={t('domainRecords')}>{domainName(t, domain)}</PanelTitle>
     <label className="index-search">{t('filterRecords')}<input type="search" value={raw}
       onChange={event => updateQuery({ q: event.target.value, page: null }, true)} /></label>
@@ -70,7 +72,9 @@ export function DomainRecord({ domain, id }: { domain: string; id: string }) {
   const record = result.data
   const View = Object.hasOwn(views, domain) ? views[domain as keyof typeof views] : undefined
   return <>
-    <Link to={domainPath(domain)} className="back-link">‹ {domainName(t, domain)}</Link>
+    <BreadcrumbBar backTo={domainPath(domain)} backLabel={domainName(t, domain)}
+      crumbs={[{ label: t('domains'), to: '/domains' }, { label: domainName(t, domain), to: domainPath(domain) },
+        { label: record?.plainName ?? id }]} />
     <PanelTitle section={domainName(t, domain)}><McText text={record?.name ?? id} /></PanelTitle>
     <QueryState result={result}>{record && <>
       <div className="item-lore">{record.tooltip?.map((line, i) => <div key={i}><McText text={line} /></div>)}</div>

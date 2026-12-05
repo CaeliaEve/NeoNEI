@@ -1,10 +1,10 @@
 import { describe, expect, test, vi } from 'vitest'
 import { api } from './api/client'
 import { adapters, type RecipeSummary } from './api/types'
-import { parseBrowserQuery, parseModQuery, removeBrowserToken } from './components/ItemBrowser'
+import { computeBrowserLimit, matchModSuggestions, parseBrowserQuery, parseModQuery, removeBrowserToken } from './components/ItemBrowser'
 import { atlasStyle, formatAmount, formatChance } from './components/ItemSprite'
 import { parseMcText } from './components/McText'
-import { recipeLayout } from './recipes/RecipeCard'
+import { isWideRecipe, recipeLayout } from './recipes/RecipeCard'
 import { categoryPath, domainPath, itemPath, pageNumber, parseLocation, parseRoute, withQuery, type Route } from './routes'
 
 describe('Minecraft text', () => {
@@ -58,6 +58,38 @@ describe('@mod item queries', () => {
     ['  ', { q: '' }],
   ]
   test.each(cases)('parses %j', (input, result) => expect(parseModQuery(input)).toEqual(result))
+})
+
+describe('item browser capacity and suggestions', () => {
+  test.each([
+    [0, 700, 60], [360, -1, 60], [356, 602, 135], [1300, 1300, 200], [90, 70, 40],
+    [312, 388, 80], [311, 387, 63],
+  ])('fits a %d × %d slot well to %d items', (width, height, limit) => {
+    expect(computeBrowserLimit(width, height)).toBe(limit)
+  })
+
+  const mods = [
+    { modId: 'GTTools', items: 10, fluids: 0 }, { modId: 'BetterGT', items: 90, fluids: 50 },
+    { modId: 'GregTech', items: 80, fluids: 30 }, { modId: 'GTFoods', items: 5, fluids: 10 },
+  ]
+  const suggest = (input: string, limit?: number) => matchModSuggestions(input, mods, limit).map(mod => mod.modId)
+
+  test('lists popular mods on a bare trailing @ and limits the defaults to eight', () => {
+    expect(suggest('steel\t@', 3)).toEqual(['BetterGT', 'GregTech', 'GTFoods'])
+    expect(matchModSuggestions('@', Array.from({ length: 10 }, (_, index) => ({ modId: `mod${index}`, items: index, fluids: 0 }))))
+      .toHaveLength(8)
+  })
+
+  test('prioritizes case insensitive prefixes, then ranks by combined item and fluid count', () => {
+    expect(suggest('ingot @gT')).toEqual(['GTFoods', 'GTTools', 'BetterGT', 'GregTech'])
+    expect(suggest('@gt', 2)).toEqual(['GTFoods', 'GTTools'])
+    expect(suggest('@unlisted')).toEqual([])
+    expect(mods[0].modId).toBe('GTTools')
+  })
+
+  test.each(['', ' ', '@GT ingot', '@GT ', 'word@GT'])('ignores input without a trailing @ token: %j', input => {
+    expect(suggest(input)).toEqual([])
+  })
 })
 
 describe('NEI browser query syntax', () => {
@@ -139,6 +171,16 @@ describe('recipe layout dispatch', () => {
   const grid = { width: 3, height: 3, cells: [0, null, 1], shaped: true }
   const layout = (adapter: string, fields: Partial<Pick<RecipeSummary, 'category' | 'grid' | 'properties'>> = {}, handler?: string) =>
     recipeLayout({ adapter, category: 'handler', grid: null, properties: {}, ...fields }, handler)
+
+  test('gives Avaritia, large grids, and recipes above 12 combined slots a full row', () => {
+    const normal = { adapter: 'vanilla_crafting', grid, inputs: null, outputs: null }
+    expect(isWideRecipe(normal)).toBe(false)
+    expect(isWideRecipe({ ...normal, adapter: 'avaritia', grid: null })).toBe(true)
+    expect(isWideRecipe({ ...normal, grid: { ...grid, width: 5, height: 5 } })).toBe(true)
+    const machine = { adapter: 'gt5u', grid: null, inputs: Array(9).fill({}), outputs: Array(3).fill({}) }
+    expect(isWideRecipe(machine)).toBe(false)
+    expect(isWideRecipe({ ...machine, outputs: Array(4).fill({}) })).toBe(true)
+  })
 
   test('uses a compact grid for Avaritia, a grid for crafting and TC4 arcane, and a machine for fuel', () => {
     expect(layout('avaritia', { grid: { ...grid, width: 9, height: 9, cells: Array(81).fill(null) } })).toBe('grid')

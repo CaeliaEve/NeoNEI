@@ -1,46 +1,76 @@
+import { useState } from 'react'
 import { api } from '../api/client'
+import type { CategorySummary } from '../api/types'
 import { McText } from '../components/McText'
 import { ItemSprite } from '../components/ItemSprite'
-import { CategoryLabel, Link, Pager, PanelTitle, QueryState, RecipeFilters, useRecipeFilters } from '../components/Ui'
+import { BreadcrumbBar, CatalystBanner, CategoryLabel, Link, Pager, PanelTitle, QueryState, RecipeToolbar, useRecipeFilters } from '../components/Ui'
 import { RecipeCard } from '../recipes/RecipeCard'
 import { categoryPath, pageNumber } from '../routes'
 import { useCatalog, useResource, useText } from '../state'
+
+export function filterCategories(categories: CategorySummary[], input: string, adapter: string) {
+  const term = input.trim().toLowerCase()
+  return categories.filter(category => (!adapter || category.adapter === adapter)
+    && (!term || [category.name, category.plainName, category.id, category.handler].some(value => value.toLowerCase().includes(term))))
+}
 
 export function CategoryIndex() {
   const { catalogId, lang } = useCatalog()
   const t = useText()
   const result = useResource(['categories', lang], signal => api.categories(lang, signal), catalogId)
+  const [input, setInput] = useState('')
+  const [adapter, setAdapter] = useState('')
+  const categories = result.data?.categories ?? []
+  const adapters = [...new Set(categories.map(category => category.adapter))].filter(Boolean).sort()
+  const matched = filterCategories(categories, input, adapter)
   return <>
     <PanelTitle section={t('neiIndex')}>{t('categories')}</PanelTitle>
+    <div className="category-index-controls">
+      <input type="search" aria-label={t('filterCategories')} placeholder={t('filterCategories')}
+        value={input} onChange={event => setInput(event.target.value)} />
+      <select aria-label={t('adapter')} value={adapter} onChange={event => setAdapter(event.target.value)}>
+        <option value="">{t('allAdapters')}</option>
+        {adapters.map(id => <option key={id}>{id}</option>)}
+      </select>
+      {result.data && <span className="count-line" role="status">{t('matchedCategories', {
+        count: matched.length.toLocaleString(), total: categories.length.toLocaleString(),
+      })}</span>}
+    </div>
     <QueryState result={result} empty={result.data?.categories.length === 0 ? t('noCategories') : undefined}>
-      <div className="entry-list">{result.data?.categories.map(category => (
+      <div className="entry-list">{matched.map(category => (
         <Link to={categoryPath(category.id)} key={category.id} className="entry"><CategoryLabel category={category} /></Link>
       ))}</div>
+      {result.data && matched.length === 0 && <p className="panel-message">{t('noMatches')}</p>}
     </QueryState>
   </>
 }
 
 export function CategoryView({ id }: { id: string }) {
-  const { catalogId, lang, query, updateQuery } = useCatalog()
+  const { catalogId, lang, query, updateQuery, recipeCols } = useCatalog()
   const t = useText()
   const page = pageNumber(query.get('page'))
   const filters = useRecipeFilters()
-  const result = useResource(['category recipes', id, lang, filters, page],
-    signal => api.categoryRecipes(id, { lang, ...filters, page, limit: 12 }, signal), catalogId)
-  const data = result.data
+  const scope = ['category recipes', id, lang, filters]
+  const result = useResource([...scope, page],
+    signal => api.categoryRecipes(id, { lang, ...filters, page, limit: 12 }, signal), catalogId, scope)
+  const data = result.data ?? result.previousData
   return <>
-    <Link to="/categories" className="back-link">‹ {t('categories')}</Link>
+    <BreadcrumbBar backTo="/categories" backLabel={t('categories')}
+      crumbs={[{ label: t('categories'), to: '/categories' }, { label: data?.category.plainName ?? id }]}
+      right={data && t('recipeCount', { count: data.total.toLocaleString(), total: data.category.recipeCount.toLocaleString() })} />
     <PanelTitle section={t('recipeCategory')}>
       {data && <ItemSprite icon={data.category} catalogId={catalogId} size={32} category />}
       <McText text={data?.category.name ?? id} />
     </PanelTitle>
-    {data && <p className="count-line">{t('recipeCount', { count: data.total.toLocaleString(), total: data.category.recipeCount.toLocaleString() })}</p>}
-    <RecipeFilters />
+    {!!data?.category.catalysts?.length && <CatalystBanner key={id} catalysts={data.category.catalysts} entities={data.entities} />}
+    <RecipeToolbar data={data && { ...data, page }} onPage={next => updateQuery({ page: next === 1 ? null : next })} />
     <QueryState result={result}>
       {data && <>
         {data.recipes.length === 0 && <p className="panel-message">{t('noRecipes')}</p>}
-        <div className="recipe-list">{data.recipes.map(recipe => <RecipeCard key={recipe.id} recipe={recipe}
-          category={data.category} entities={data.entities} />)}</div>
+        <div className="recipe-list-wrap"><div className={`recipe-list${recipeCols === 2 ? ' two-col' : ''}`}>
+          {data.recipes.map(recipe => <RecipeCard key={recipe.id} recipe={recipe}
+            category={data.category} entities={data.entities} showCatalysts={false} />)}
+        </div></div>
         <Pager data={data} onPage={next => updateQuery({ page: next === 1 ? null : next })} />
       </>}
     </QueryState>

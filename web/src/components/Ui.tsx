@@ -1,25 +1,45 @@
-import type { ComponentProps, ReactNode } from 'react'
+import { useEffect, useId, useState, type ComponentProps, type ReactNode } from 'react'
 import {
-  adapters, recipeSpecials, voltageTiers, type CategorySummary, type ItemSummary, type Paging, type RecipeSpecial, type VoltageTier,
+  adapters, recipeSpecials, voltageTiers, type CategorySummary, type Entities, type ItemSummary, type Paging, type RecipeSpecial, type VoltageTier,
 } from '../api/types'
 import type { TextKey } from '../i18n'
+import { refItem } from '../recipes/parts'
 import { useCatalog, useText } from '../state'
 import { ItemSlot } from './ItemSlot'
 import { ItemSprite } from './ItemSprite'
 import { McText } from './McText'
 
-export function Link({ to, onClick, ...props }: Omit<ComponentProps<'a'>, 'href'> & { to: string }) {
+export function Link({ to, preserve = true, onClick, ...props }: Omit<ComponentProps<'a'>, 'href'> & { to: string; preserve?: boolean }) {
   const { navigate, href } = useCatalog()
-  return <a {...props} href={href(to)} onClick={event => {
+  return <a {...props} href={preserve ? href(to) : to} onClick={event => {
     onClick?.(event)
     if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return
     event.preventDefault()
-    navigate(to)
+    navigate(to, preserve)
   }} />
 }
 
 export function PanelTitle({ section, children }: { section?: string; children: ReactNode }) {
   return <header className="panel-title">{section && <div className="eyebrow">{section}</div>}<h1>{children}</h1></header>
+}
+
+export function BreadcrumbBar({ backTo, backLabel, crumbs, right }: {
+  backTo: string; backLabel: string; crumbs: { label: string; to?: string }[]; right?: ReactNode
+}) {
+  const { back, canBack, navigate } = useCatalog()
+  const t = useText()
+  return <div className="breadcrumb-bar">
+    <button className="nei-button mini" title={canBack ? t('back') : backLabel}
+      onClick={() => canBack ? back() : navigate(backTo)}>‹ {t('back')}</button>
+    <nav aria-label={t('breadcrumbs')}>
+      <ol>{crumbs.map(({ label, to }, index) => (
+        <li key={index}>{index > 0 && <span aria-hidden="true">/</span>}
+          {to ? <Link to={to}>{label}</Link> : <span aria-current={index === crumbs.length - 1 ? 'page' : undefined}>{label}</span>}
+        </li>
+      ))}</ol>
+    </nav>
+    {right && <div className="breadcrumb-readout">{right}</div>}
+  </div>
 }
 
 export function QueryState({ result, empty, children }: {
@@ -38,19 +58,80 @@ export function QueryState({ result, empty, children }: {
   return <>{children}</>
 }
 
-export function Pager({ data, onPage }: { data?: Paging; onPage: (page: number) => void }) {
+export const lastPage = (data: Paging) => Math.max(1, Math.ceil(data.total / data.limit))
+
+export function clampPageInput(draft: string, current: number, last: number) {
+  const value = Number(draft)
+  return draft.trim() && Number.isFinite(value) ? Math.max(1, Math.min(last, Math.trunc(value))) : current
+}
+
+function PageInput({ page, last, onPage }: { page: number; last: number; onPage: (page: number) => void }) {
+  const t = useText()
+  const [draft, setDraft] = useState(String(page))
+  useEffect(() => setDraft(String(page)), [page])
+  return <input type="number" className="pager-input" min={1} max={last} aria-label={t('pageNumber')} value={draft}
+    onChange={event => setDraft(event.target.value)}
+    onKeyDown={event => {
+      if (event.key === 'Enter') {
+        event.preventDefault()
+        event.currentTarget.blur()
+      }
+    }}
+    onBlur={event => {
+      const next = clampPageInput(event.currentTarget.value, page, last)
+      setDraft(String(next))
+      if (next !== page) onPage(next)
+    }} />
+}
+
+export function Pager({ data, compact, onPage }: { data?: Paging; compact?: boolean; onPage: (page: number) => void }) {
   const t = useText()
   if (!data) return null
-  const last = Math.max(1, Math.ceil(data.total / data.limit))
+  const last = lastPage(data)
   return (
-    <div className="pager">
+    <div className={`pager${compact ? ' pager-compact' : ''}`}>
       <button className="nei-button" aria-label={t('firstPage')} disabled={data.page <= 1} onClick={() => onPage(1)}>«</button>
       <button className="nei-button" aria-label={t('previousPage')} disabled={data.page <= 1} onClick={() => onPage(data.page - 1)}>‹</button>
-      <span aria-live="polite">{data.page} / {last}</span>
+      <PageInput page={data.page} last={last} onPage={onPage} />
+      <span aria-live="polite">/ {last}</span>
       <button className="nei-button" aria-label={t('nextPage')} disabled={data.page >= last} onClick={() => onPage(data.page + 1)}>›</button>
       <button className="nei-button" aria-label={t('lastPage')} disabled={data.page >= last} onClick={() => onPage(last)}>»</button>
     </div>
   )
+}
+
+export function CatalystBanner({ catalysts, entities, initialLimit = 12 }: {
+  catalysts: string[]; entities: Entities; initialLimit?: number
+}) {
+  const t = useText()
+  const id = useId()
+  const [expanded, setExpanded] = useState(false)
+  const remaining = catalysts.length - initialLimit
+  if (!catalysts.length) return null
+  const visible = expanded ? catalysts : catalysts.slice(0, initialLimit)
+  return <div className="recipe-catalysts catalyst-banner">
+    <span>{t('machineCatalysts')}</span>
+    <div className="catalyst-slots" id={id}>{visible.map((key, index) => (
+      <ItemSlot key={`${key}:${index}`} size={24} stacks={[{ item: refItem(entities, key, 'item'), notes: [t('categoryCatalyst')] }]} />
+    ))}</div>
+    {remaining > 0 && <button className="nei-button mini" aria-expanded={expanded} aria-controls={id}
+      aria-label={expanded ? t('collapseCatalysts') : t('expandCatalysts', { count: remaining })}
+      onClick={() => setExpanded(value => !value)}>{expanded ? '▴' : `+${remaining}`}</button>}
+  </div>
+}
+
+export function RecipeToolbar({ data, onPage }: { data?: Paging; onPage: (page: number) => void }) {
+  const { recipeCols, setRecipeCols } = useCatalog()
+  const t = useText()
+  return <div className="recipe-toolbar">
+    <RecipeFilters />
+    <div className="recipe-toolbar-actions">
+      <button className="nei-button mini" onClick={() => setRecipeCols(recipeCols === 2 ? 1 : 2)}>
+        {t(recipeCols === 2 ? 'oneColumn' : 'twoColumns')}
+      </button>
+      <Pager data={data} compact onPage={onPage} />
+    </div>
+  </div>
 }
 
 export function ItemGrid({ items }: { items: ItemSummary[] }) {

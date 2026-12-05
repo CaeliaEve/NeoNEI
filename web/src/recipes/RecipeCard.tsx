@@ -1,7 +1,6 @@
 import type { CategorySummary, Entities, RecipeSummary } from '../api/types'
-import { ItemSlot } from '../components/ItemSlot'
 import { McText } from '../components/McText'
-import { CategoryLabel, Link } from '../components/Ui'
+import { CatalystBanner, CategoryLabel, Link } from '../components/Ui'
 import { resolveEntity } from '../domains/helpers'
 import type { domainKeys } from '../i18n'
 import { categoryPath, domainPath, withQuery } from '../routes'
@@ -9,7 +8,7 @@ import { useText } from '../state'
 import { AltarRecipe } from './AltarRecipe'
 import { GridRecipe } from './GridRecipe'
 import { MachineRecipe } from './MachineRecipe'
-import { properties, refItem, ReturnSlots, type RecipeProps } from './parts'
+import { properties, ReturnSlots, type RecipeProps } from './parts'
 
 type Layout = 'grid' | 'machine' | 'altar'
 export function recipeLayout(recipe: Pick<RecipeSummary, 'adapter' | 'category' | 'grid' | 'properties'>, handler = ''): Layout {
@@ -21,6 +20,10 @@ export function recipeLayout(recipe: Pick<RecipeSummary, 'adapter' | 'category' 
   if (adapter === 'tc4' && /arcane|wand/.test(identity)) return 'grid'
   if (adapter === 'avaritia' || (grid && adapter !== 'forestry')) return 'grid'
   return 'machine'
+}
+
+export function isWideRecipe({ adapter, grid, inputs, outputs }: Pick<RecipeSummary, 'adapter' | 'grid' | 'inputs' | 'outputs'>): boolean {
+  return adapter === 'avaritia' || (grid?.width ?? 0) > 3 || (inputs?.length ?? 0) + (outputs?.length ?? 0) > 12
 }
 
 const layouts = { grid: GridRecipe, machine: MachineRecipe, altar: AltarRecipe }
@@ -56,14 +59,14 @@ export function recipeDomainLink(recipe: Pick<RecipeSummary, 'category' | 'input
   return domainPath(domain)
 }
 
-export function RecipeCard({ category, recipe, entities }: RecipeProps & { category?: CategorySummary }) {
+export function RecipeCard({ category, recipe, entities, showCatalysts = true }: RecipeProps & { category?: CategorySummary; showCatalysts?: boolean }) {
   const t = useText()
   const layout = recipeLayout(recipe, category?.handler)
   const LayoutBody = layouts[layout]
   const fake = properties(recipe).fake === true
   const domain = recipeDomainLink(recipe, entities, category?.handler)
   return (
-    <article className="recipe-card" data-layout={layout}>
+    <article className="recipe-card" data-layout={layout} data-wide={isWideRecipe(recipe) ? 'true' : undefined}>
       <header className="recipe-heading">
         <h3><Link className="category-title-link" to={categoryPath(recipe.category)}>
           {category ? <CategoryLabel category={category} count={false} /> : recipe.category}
@@ -75,12 +78,8 @@ export function RecipeCard({ category, recipe, entities }: RecipeProps & { categ
       </header>
       <LayoutBody recipe={recipe} entities={entities} />
       <ReturnSlots recipe={recipe} entities={entities} />
-      {category?.catalysts?.length ? <div className="recipe-catalysts">
-        <span>{t('machineCatalysts')}</span><div className="recipe-slots">
-          {category.catalysts.map((id, index) => <ItemSlot key={`${id}:${index}`} size={24}
-            stacks={[{ item: refItem(entities, id, 'item'), notes: [t('categoryCatalyst')] }]} />)}
-        </div>
-      </div> : null}
+      {showCatalysts && category?.catalysts?.length
+        ? <CatalystBanner key={category.id} catalysts={category.catalysts} entities={entities} initialLimit={6} /> : null}
       {recipe.notes?.length ? <div className="recipe-notes">
         {recipe.notes.map((line, index) => <p key={index}><McText text={line} /></p>)}
       </div> : null}

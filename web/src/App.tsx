@@ -4,9 +4,10 @@ import { GlobalSearch } from './components/GlobalSearch'
 import { ItemBrowser } from './components/ItemBrowser'
 import { ItemSlot } from './components/ItemSlot'
 import { McTooltip } from './components/McTooltip'
-import { quickLinks, SidebarLeft } from './components/SidebarLeft'
+import { PrimaryNav, SidebarLeft } from './components/SidebarLeft'
 import { Link, PanelTitle } from './components/Ui'
-import { CatalogProvider, readStorage, useCatalog, useLocaleControl, useResource, useText, writeStorage } from './state'
+import { domainPath, withQuery } from './routes'
+import { CatalogProvider, readStorage, toItemSummary, useCatalog, useLocaleControl, useResource, useText, writeStorage } from './state'
 import { CategoryIndex, CategoryView } from './views/CategoryView'
 import { ItemDetail } from './views/ItemDetail'
 import { OreGroupIndex, OreGroupView } from './views/OreGroupView'
@@ -31,32 +32,44 @@ export function updateWorkbenchDrawer(current: DrawerState, { path, narrow, togg
   return toggle ? (active?.id === toggle ? null : { id: toggle, path, focusSearch }) : active
 }
 
+const homeDomains = ['structures', 'gt_oreveins', 'gt_materials', 'gt_circuits', 'tc4_research', 'tconstruct_materials', 'mobs_drops'] as const
+
 function Overview() {
-  const { meta, setSearchOpen } = useCatalog()
+  const { catalogId, meta, query, recent, bookmarks, setSearchOpen } = useCatalog()
   const t = useText()
-  const stats = meta ? [
-    ['items', meta.counts.items], ['fluids', meta.counts.fluids],
-    ['recipes', meta.counts.recipes], ['categories', meta.counts.categories],
-  ] as const : []
+  const stats = [
+    ['items', '/categories'], ['fluids', withQuery('/', { kind: 'fluid', lang: query.get('lang') })],
+    ['recipes', '/categories'], ['domains', '/domains'],
+  ] as const
+  const resume = (recent.length ? recent : bookmarks).slice(0, 16)
   return <>
-    <PanelTitle section="NOT ENOUGH ITEMS">{t('inventory')}</PanelTitle>
-    <div className="inventory-intro">
-      <div className="crafting-grid inventory-grid" aria-hidden="true">{Array.from({ length: 9 }, (_, i) => <ItemSlot key={i} />)}</div>
-      <div>
-        <h2>{t('itemCatalog')}</h2>
-        <p>{t('inventoryHint')}</p>
-        <button className="nei-button" onClick={() => setSearchOpen(true)}>{t('catalogSearch')} <kbd>Ctrl+K</kbd></button>
-      </div>
-    </div>
-    {stats.length > 0 && <dl className="inventory-counts">{stats.map(([label, count]) => (
-      <div key={label}><dt>{t(label)}</dt><dd>{count.toLocaleString()}</dd></div>
-    ))}</dl>}
-    <h2 className="index-heading">{t('catalogIndex')}</h2>
-    <div className="entry-list overview-links">{quickLinks.slice(1).map(([to, label, icon]) => (
-      <Link to={to} key={to} className="entry"><span aria-hidden="true">{icon}</span><span className="entry-name">{t(label)}</span><span aria-hidden="true">›</span></Link>
+    <header className="workbench-heading">
+      <h1>{t('workbenchHome')}</h1>
+      <button className="nei-button" onClick={() => setSearchOpen(true)}>{t('catalogSearch')} <kbd>Ctrl+K</kbd></button>
+    </header>
+    <div className="workbench-stats">{stats.map(([label, to]) => (
+      <Link key={label} to={to} preserve={label !== 'fluids'} className="nei-button">
+        <span>{t(label === 'domains' ? 'navDomains' : label)}</span><strong>{meta?.counts[label].toLocaleString() ?? '—'}</strong>
+      </Link>
     ))}</div>
+    <div className="workbench-resume">
+      <section>
+        <h2>{t('continueReading')}</h2>
+        <div className="browser-slots resume-slots">{resume.length
+          ? resume.map(item => <ItemSlot key={item.id} stacks={[{ item: toItemSummary(item, catalogId) }]} />)
+          : <p>{t('resumeHint')}</p>}</div>
+      </section>
+      <section>
+        <h2>{t('quickDomains')}</h2>
+        <div className="workbench-domains">
+          {homeDomains.map(domain => <Link key={domain} to={domainPath(domain)} className="nei-button mini">{t(domain)}</Link>)}
+          <Link to="/plan" className="nei-button mini">▨ {t('planner')}</Link>
+        </div>
+      </section>
+    </div>
     <div className="shortcut-strip">
       <span><kbd>/</kbd> {t('filterItems')}</span><span><kbd>P</kbd> {t('planner')}</span><span><kbd>Backspace</kbd> {t('back')}</span>
+      <span><kbd>R</kbd> {t('recipes')} · <kbd>U</kbd> {t('uses')} · <kbd>A</kbd> {t('bookmark')}</span>
     </div>
   </>
 }
@@ -87,7 +100,7 @@ function Workbench({ dark, setDark, catalogId, offline, ready, metaError, retryM
   dark: boolean; setDark: (dark: boolean) => void; catalogId: string; offline: boolean; ready: boolean
   metaError?: string; retryMeta?: () => void
 }) {
-  const { lang, query, route, searchOpen, setSearchOpen, setSlot, animations, setAnimations } = useCatalog()
+  const { lang, query, route, searchOpen, setSearchOpen, setSlot, animations, setAnimations, leftCollapsed } = useCatalog()
   const t = useText()
   const { setLang, locales } = useLocaleControl()
   const status = offline ? t(catalogId ? 'connectionLost' : 'unavailable')
@@ -131,14 +144,14 @@ function Workbench({ dark, setDark, catalogId, offline, ready, metaError, retryM
   })
   useEffect(() => {
     const listener = (event: KeyboardEvent) => onWorkbenchKey(event)
-    window.addEventListener('keydown', listener, true)
-    return () => window.removeEventListener('keydown', listener, true)
+    window.addEventListener('keydown', listener)
+    return () => window.removeEventListener('keydown', listener)
   }, [])
   useEffect(() => { window.scrollTo({ top: 0, behavior: 'instant' }) }, [path])
   return <>
     <header className="topbar" inert={!!drawer}>
       <Link className="wordmark" to="/" aria-label={`NeoNEI · ${t('inventory')}`}><span className="brand-icon" aria-hidden="true">▦</span><span>Neo<span>NEI</span></span></Link>
-      <span className="edition">{t('edition')}</span>
+      <PrimaryNav />
       <div className="top-controls">
         {([['navigation-drawer', 'menuDrawer'], ['items-drawer', 'itemsDrawer']] as const).map(([id, label]) => (
           <button key={id} className="nei-button drawer-toggle" aria-controls={id} aria-expanded={drawer?.id === id}
@@ -157,7 +170,7 @@ function Workbench({ dark, setDark, catalogId, offline, ready, metaError, retryM
           title={t('toggleAnimations')} onClick={() => setAnimations(!animations)}>{t(animations ? 'animationsOn' : 'animationsOff')}</button>
       </div>
     </header>
-    <div className="workspace">
+    <div className="workspace" data-left-collapsed={leftCollapsed}>
       <SidebarLeft drawerOpen={drawer?.id === 'navigation-drawer'} onDrawerClose={closeDrawer} />
       <main className="nei-panel center-panel" id="catalog-view" inert={!!drawer}><CenterView /></main>
       <ItemBrowser drawerOpen={drawer?.id === 'items-drawer'} onDrawerClose={closeDrawer} />

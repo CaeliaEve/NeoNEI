@@ -1,7 +1,8 @@
 import {
   createContext, useCallback, useContext, useEffect, useEffectEvent, useState, type Dispatch, type ReactNode, type SetStateAction,
 } from 'react'
-import type { ItemSummary, Meta } from './api/types'
+import { api } from './api/client'
+import type { IconAnim, ItemSummary, Kind, Meta } from './api/types'
 import { t, type Translate } from './i18n'
 import { browserKeys, itemPath, parseLocation, withQuery, type QueryUpdate } from './routes'
 
@@ -18,7 +19,33 @@ export function writeStorage(key: string, value: unknown) {
   try { localStorage.setItem(`neonei.${key}`, JSON.stringify(value)) } catch { /* Storage can be disabled. */ }
 }
 
-export type SavedItem = Pick<ItemSummary, 'id' | 'name' | 'plainName'>
+export interface SavedItem {
+  id: string
+  name: string
+  plainName: string
+  kind?: Kind
+  key?: string
+  registry?: string
+  modId?: string
+  iconAtlas?: number | null
+  iconX?: number | null
+  iconY?: number | null
+  iconAnim?: IconAnim | null
+  hasEffect?: boolean
+  catalogId?: string
+  locale?: string
+}
+
+export function toItemSummary(saved: SavedItem, catalogId = saved.catalogId): ItemSummary {
+  // An atlas coordinate is only meaningful in the snapshot that supplied it.
+  const icon = saved.catalogId === catalogId ? saved : undefined
+  return {
+    id: saved.id, name: saved.name, plainName: saved.plainName, kind: saved.kind ?? 'item',
+    key: saved.key ?? '', registry: saved.registry ?? '', modId: saved.modId ?? '', locale: saved.locale ?? '',
+    groupKey: null, iconAtlas: icon?.iconAtlas ?? null, iconX: icon?.iconX ?? null, iconY: icon?.iconY ?? null,
+    iconAnim: icon?.iconAnim, hasEffect: icon?.hasEffect,
+  }
+}
 export interface ActiveSlot {
   owner: string
   item: ItemSummary
@@ -37,9 +64,14 @@ type AppState = Nav & {
   meta?: Meta
   bookmarks: SavedItem[]
   recent: SavedItem[]
+  clearRecent: () => void
   toggleBookmark: (item: SavedItem) => void
   visitItem: (item: SavedItem) => void
   currentItem: SavedItem | undefined
+  leftCollapsed: boolean
+  setLeftCollapsed: (collapsed: boolean) => void
+  recipeCols: 1 | 2
+  setRecipeCols: (cols: 1 | 2) => void
   slot: ActiveSlot | null
   setSlot: Dispatch<SetStateAction<ActiveSlot | null>>
   hovered: HoveredItem | null
@@ -70,12 +102,15 @@ function readURL() {
 function useNavigation() {
   const [url, setURL] = useState(readURL)
   const [index, setIndex] = useState<number>(() => history.state?.neoneiIndex ?? 0)
+  const [maxIndex, setMaxIndex] = useState(index)
   const { route, query } = parseLocation(url)
   useEffect(() => {
     history.replaceState({ ...history.state, neoneiIndex: history.state?.neoneiIndex ?? 0 }, '', location.href)
     function sync() {
       setURL(readURL())
-      setIndex(history.state?.neoneiIndex ?? 0)
+      const restoredIndex = history.state?.neoneiIndex ?? 0
+      setIndex(restoredIndex)
+      setMaxIndex(max => Math.max(max, restoredIndex))
     }
     window.addEventListener('popstate', sync)
     return () => window.removeEventListener('popstate', sync)
@@ -95,7 +130,10 @@ function useNavigation() {
     const next = history.state?.neoneiIndex ?? 0
     const newIndex = replace ? next : next + 1
     if (replace) history.replaceState({ ...history.state, neoneiIndex: newIndex }, '', target)
-    else history.pushState({ neoneiIndex: newIndex }, '', target)
+    else {
+      history.pushState({ neoneiIndex: newIndex }, '', target)
+      setMaxIndex(newIndex)
+    }
     setIndex(newIndex)
     setURL(readURL())
   }
@@ -103,12 +141,20 @@ function useNavigation() {
     route, query, href, navigate,
     back: () => { if (index > 0) history.back() },
     canBack: index > 0,
+    forward: () => { if (index < maxIndex) history.forward() },
+    canForward: index < maxIndex,
     updateQuery: (changes: QueryUpdate, replace = false) =>
       navigate(withQuery(location.pathname + location.search, changes), false, replace),
   }
 }
 
-function savedItem({ id, name, plainName }: SavedItem): SavedItem { return { id, name, plainName } }
+function savedItem(item: SavedItem, catalogId: string, lang: string): SavedItem {
+  const { id, name, plainName, kind, key, registry, modId, iconAtlas, iconX, iconY, iconAnim, hasEffect } = item
+  return { id, name, plainName, kind, key, registry, modId, iconAtlas, iconX, iconY, iconAnim, hasEffect, catalogId, locale: lang }
+}
+
+const needsHydration = (entry: SavedItem, catalogId: string, lang: string) =>
+  entry.catalogId !== catalogId || entry.locale !== lang || entry.iconAtlas === undefined
 
 export function CatalogProvider({ catalogId, meta, children }: { catalogId: string; meta?: Meta; children: ReactNode }) {
   const nav = useNavigation()
@@ -119,6 +165,9 @@ export function CatalogProvider({ catalogId, meta, children }: { catalogId: stri
     : locales.includes('zh_CN') ? 'zh_CN' : meta?.defaultLocale || 'en_US'
   const [bookmarks, setBookmarks] = useState(() => readStorage<SavedItem[]>('bookmarks', []))
   const [recent, setRecent] = useState(() => readStorage<SavedItem[]>('recent', []))
+  const [visitedItem, setVisitedItem] = useState<SavedItem>()
+  const [leftCollapsed, setLeftCollapsed] = useState(() => readStorage<unknown>('leftCollapsed', false) === true)
+  const [recipeCols, setRecipeCols] = useState<1 | 2>(() => readStorage<unknown>('recipeCols', 2) === 1 ? 1 : 2)
   const [slot, setSlot] = useState<ActiveSlot | null>(null)
   const [hovered, setHovered] = useState<HoveredItem | null>(null)
   const [searchOpen, setSearchOpen] = useState(false)
@@ -132,15 +181,17 @@ export function CatalogProvider({ catalogId, meta, children }: { catalogId: stri
     writeStorage('animations', next)
   }
   const itemId = nav.route.name === 'item' ? nav.route.id : undefined
-  const currentItem = recent.find(item => item.id === itemId)
+  const currentItem = visitedItem?.id === itemId ? visitedItem : recent.find(item => item.id === itemId)
   const visitItem = useCallback((item: SavedItem) => {
-    setRecent(list => list[0]?.id === item.id && list[0].name === item.name
-      ? list : [savedItem(item), ...list.filter(entry => entry.id !== item.id)].slice(0, 20))
-    setBookmarks(list => list.map(entry => entry.id === item.id && entry.name !== item.name ? savedItem(item) : entry))
-  }, [])
+    const entry = savedItem(item, catalogId, lang)
+    setVisitedItem(entry)
+    setRecent(list => [entry, ...list.filter(saved => saved.id !== item.id)].slice(0, 20))
+    setBookmarks(list => list.some(saved => saved.id === item.id)
+      ? list.map(saved => saved.id === item.id ? entry : saved) : list)
+  }, [catalogId, lang])
   const toggleBookmark = (item: SavedItem) => {
     setBookmarks(list => list.some(entry => entry.id === item.id)
-      ? list.filter(entry => entry.id !== item.id) : [savedItem(item), ...list])
+      ? list.filter(entry => entry.id !== item.id) : [savedItem(item, catalogId, lang), ...list])
   }
   const setLang = (next: string) => {
     setPreference(next)
@@ -150,20 +201,48 @@ export function CatalogProvider({ catalogId, meta, children }: { catalogId: stri
 
   useEffect(() => writeStorage('bookmarks', bookmarks), [bookmarks])
   useEffect(() => writeStorage('recent', recent), [recent])
+  useEffect(() => writeStorage('leftCollapsed', leftCollapsed), [leftCollapsed])
+  useEffect(() => writeStorage('recipeCols', recipeCols), [recipeCols])
+  const refreshSavedItems = useEffectEvent((signal: AbortSignal) => {
+    const ids = [...new Set([...bookmarks, ...recent].filter(entry => needsHydration(entry, catalogId, lang))
+      .map(entry => entry.id))].slice(0, 30)
+    let next = 0
+    async function worker() {
+      while (!signal.aborted && next < ids.length) {
+        const id = ids[next++]
+        try {
+          const item = await api.item(id, lang, signal)
+          if (signal.aborted) return
+          const fresh = savedItem(item, catalogId, lang)
+          const refresh = (list: SavedItem[]) => list.some(entry => entry.id === id)
+            ? list.map(entry => entry.id === id ? fresh : entry) : list
+          setBookmarks(refresh)
+          setRecent(refresh)
+        } catch { /* Keep saved names and links when an item is missing or the catalog is offline. */ }
+      }
+    }
+    for (let i = 0; i < Math.min(4, ids.length); i++) void worker()
+  })
+  useEffect(() => {
+    if (!catalogId) return
+    const controller = new AbortController()
+    refreshSavedItems(controller.signal)
+    return () => controller.abort()
+  }, [catalogId, lang])
   useEffect(() => { document.documentElement.lang = lang.replace('_', '-') }, [lang])
   useEffect(() => { document.documentElement.dataset.animations = animations ? 'on' : 'off' }, [animations])
   const onKeyDown = useEffectEvent((event: KeyboardEvent) => {
     if (event.defaultPrevented || event.isComposing || event.repeat) return
     const target = event.target instanceof Element ? event.target : null
     const key = event.key.toLowerCase()
-    const fromStructure = hovered && /^[ruap]$/.test(key) && target?.closest('.structure-controls')
-    if (!fromStructure && target?.closest('input, select, textarea, dialog, [contenteditable]:not([contenteditable="false"])')) return
     if ((event.ctrlKey || event.metaKey) && !event.altKey && key === 'k') {
       event.preventDefault()
       setSlot(null)
       setSearchOpen(open => !open)
       return
     }
+    const fromStructure = hovered && /^[ruap]$/.test(key) && target?.closest('.structure-controls')
+    if (!fromStructure && target?.closest('input, select, textarea, dialog, [contenteditable]:not([contenteditable="false"])')) return
     if (event.ctrlKey || event.metaKey || event.altKey || searchOpen) return
     const item = hovered?.item ?? (slot ? (slot.canOpen ? slot.item : undefined) : currentItem ?? (itemId ? { id: itemId } : undefined))
     switch (key) {
@@ -193,7 +272,8 @@ export function CatalogProvider({ catalogId, meta, children }: { catalogId: stri
   return (
     <Catalog.Provider value={{
       ...nav, catalogId, meta, lang, bookmarks, recent, toggleBookmark, visitItem, currentItem, slot, setSlot, hovered, setHovered,
-      searchOpen, setSearchOpen, animations, setAnimations,
+      searchOpen, setSearchOpen, animations, setAnimations, leftCollapsed, setLeftCollapsed, recipeCols, setRecipeCols,
+      clearRecent: () => setRecent([]),
     }}>
       <LocaleControl.Provider value={{ setLang, locales }}>{children}</LocaleControl.Provider>
     </Catalog.Provider>
@@ -203,23 +283,25 @@ export function CatalogProvider({ catalogId, meta, children }: { catalogId: stri
 const LocaleControl = createContext<{ setLang: (lang: string) => void; locales: string[] }>({ setLang: () => {}, locales: [] })
 export function useLocaleControl() { return useContext(LocaleControl) }
 
-export function useResource<T>(parts: unknown[] | null, load: (signal: AbortSignal) => Promise<T>, catalogId: string) {
+export function useResource<T>(parts: unknown[] | null, load: (signal: AbortSignal) => Promise<T>, catalogId: string, retainWithin?: unknown[]) {
   const key = catalogId && parts !== null ? JSON.stringify([catalogId, ...parts]) : ''
+  const scope = key && retainWithin ? JSON.stringify([catalogId, ...retainWithin]) : ''
   const fetchData = useEffectEvent(load)
-  const [result, setResult] = useState<{ key: string; data?: T; error?: Error }>()
+  const [result, setResult] = useState<{ key: string; scope: string; data?: T; error?: Error }>()
   const [attempt, setAttempt] = useState(0)
   useEffect(() => {
     if (!key) return
     const controller = new AbortController()
     fetchData(controller.signal).then(
-      data => { if (!controller.signal.aborted) setResult({ key, data }) },
-      error => { if (!controller.signal.aborted) setResult({ key, error: error instanceof Error ? error : new Error(String(error)) }) },
+      data => { if (!controller.signal.aborted) setResult({ key, scope, data }) },
+      error => { if (!controller.signal.aborted) setResult({ key, scope, error: error instanceof Error ? error : new Error(String(error)) }) },
     )
     return () => controller.abort()
-  }, [key, attempt])
+  }, [key, scope, attempt])
   const active = result?.key === key ? result : undefined
   return {
     data: active?.data, error: active?.error, loading: !!key && !active,
+    previousData: scope && !active && result?.scope === scope ? result.data : undefined,
     retry: () => { setResult(undefined); setAttempt(count => count + 1) },
   }
 }

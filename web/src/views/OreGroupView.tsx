@@ -2,7 +2,7 @@ import { api } from '../api/client'
 import type { GroupPage, GroupSummary, ItemPage, OrePage } from '../api/types'
 import { ItemSprite } from '../components/ItemSprite'
 import { McText } from '../components/McText'
-import { ItemGrid, Link, Pager, PanelTitle, QueryState } from '../components/Ui'
+import { BreadcrumbBar, ItemGrid, Link, Pager, PanelTitle, QueryState } from '../components/Ui'
 import { pageNumber } from '../routes'
 import { useCatalog, useDebounced, useResource, useText } from '../state'
 
@@ -51,12 +51,13 @@ export function OreGroupView({ mode, id }: { mode: 'ores' | 'groups'; id: string
   const name = data && 'group' in data ? data.group.representative?.name : undefined
   const title = t(mode)
   return <>
-    <Link className="back-link" to={`/${mode}`}>‹ {title}</Link>
+    <BreadcrumbBar backTo={`/${mode}`} backLabel={title}
+      crumbs={[{ label: title, to: `/${mode}` }, { label: data && 'group' in data ? data.group.representative?.plainName ?? id : id }]}
+      right={data && t('members', { count: data.total.toLocaleString() })} />
     <PanelTitle section={title}><McText text={name ?? id} /></PanelTitle>
     {name && <div className="item-key">{id}</div>}
     <QueryState result={result}>
       {data && <>
-        <p className="count-line">{t('members', { count: data.total.toLocaleString() })}</p>
         {data.items.length ? <div className="members-grid"><ItemGrid items={data.items} /></div>
           : <p className="panel-message">{t('noMembers')}</p>}
         <Pager data={data} onPage={next => updateQuery({ page: next === 1 ? null : next })} />

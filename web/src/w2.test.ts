@@ -3,10 +3,15 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 import App, { updateWorkbenchDrawer } from './App'
 import { api } from './api/client'
-import { adapters, recipeSpecials, voltageTiers, type DomainDetail, type IconAnim, type ItemSummary, type RecipeSummary } from './api/types'
+import {
+  adapters, recipeSpecials, voltageTiers, type CategorySummary, type DomainDetail, type IconAnim, type ItemDetail as Item,
+  type ItemRecipesPage, type ItemSummary, type RecipeSummary,
+} from './api/types'
 import { ItemBrowser } from './components/ItemBrowser'
+import { ItemSlot } from './components/ItemSlot'
 import { animFrameAt, ItemSprite } from './components/ItemSprite'
-import { changeRecipeTier, parseRecipeFilters, RecipeFilters, resetRecipeFilters } from './components/Ui'
+import { SidebarLeft } from './components/SidebarLeft'
+import { changeRecipeTier, clampPageInput, Pager, parseRecipeFilters, RecipeFilters, resetRecipeFilters } from './components/Ui'
 import { GtSmallOres } from './domains/GtDomains'
 import { TConstructMaterials } from './domains/MagicBioDomains'
 import {
@@ -17,7 +22,10 @@ import { domainKeys, domainName, t } from './i18n'
 import { RecipeCard, recipeDomainLink } from './recipes/RecipeCard'
 import { PropertyList } from './recipes/parts'
 import { withQuery } from './routes'
-import { CatalogProvider } from './state'
+import * as state from './state'
+import { CatalogProvider, toItemSummary } from './state'
+import { CategoryIndex, CategoryView, filterCategories } from './views/CategoryView'
+import { ItemDetail } from './views/ItemDetail'
 import { defaultPlanOptions, emptyPlanChoices, fitsVoltage, hasPositiveYield, makePlanRequest, setRecipeOverride, toggleBaseItem } from './views/planner'
 
 const summary = (id: string, key: string, name: string, kind: ItemSummary['kind'] = 'item'): ItemSummary => ({
@@ -151,9 +159,140 @@ describe('advanced item browser controls', () => {
     expect(view).toMatch(/<select aria-label="Item kind" disabled="">.*<option value="fluid" selected="">Fluids<\/option>/)
     expect(view).toContain('aria-label="Remove filter #ingot*"')
     expect(view).toContain('aria-label="Remove filter -hot"')
-    expect(view).toContain('@mod · #ore* · -exclude · $fluid')
+    expect(view).toContain('aria-label="Search syntax"')
+    expect(view).toMatch(/class="syntax-popover" id="item-browser-syntax" hidden="">.*@mod · #ore\* · -exclude · \$fluid/)
+    expect(view).not.toContain('class="browser-syntax"')
     const unknown = renderWorkbench(createElement(ItemBrowser), 'en_US', withQuery('/', { bq: '@unlisted' }))
     expect(unknown).toContain('<option value="unlisted" selected="">unlisted</option>')
+  })
+})
+
+describe('editable paging', () => {
+  test.each([['-4', 1], ['0', 1], ['4', 4], ['5.8', 5], ['90', 9], ['', 3], ['-', 3], ['Infinity', 3]])(
+    'clamps the draft %j to page %d', (draft, next) => expect(clampPageInput(draft, 3, 9)).toBe(next),
+  )
+
+  test('renders the current page, bounds, and navigation buttons in both modes', () => {
+    const props = { data: { page: 3, total: 31, limit: 10 }, onPage: vi.fn() }
+    const compact = renderWorkbench(createElement(Pager, { ...props, compact: true }))
+    const full = renderWorkbench(createElement(Pager, props))
+    expect(compact).toContain('class="pager pager-compact"')
+    expect(full).toContain('class="pager"')
+    expect(full).toMatch(/type="number" class="pager-input" min="1" max="4" aria-label="Page number" value="3"/)
+    expect(full).toContain('<span aria-live="polite">/ 4</span>')
+    const last = renderWorkbench(createElement(Pager, { ...props, data: { ...props.data, page: 4 } }))
+    expect(last).toMatch(/aria-label="Next page" disabled=""/)
+    expect(last).toMatch(/aria-label="Page number" value="4"/)
+  })
+})
+
+describe('saved item shelves', () => {
+  test('opens a legacy bookmark with a real recipe link before hydration', () => {
+    const old = { id: 'i_legacy', name: 'Legacy', plainName: 'Legacy' }
+    const item = toItemSummary(old)
+    expect(item).toEqual({ ...old, kind: 'item', key: '', registry: '', modId: '', locale: '', groupKey: null,
+      iconAtlas: null, iconX: null, iconY: null, iconAnim: undefined, hasEffect: undefined })
+    expect(item.id).not.toBe(item.key)
+    const view = renderWorkbench(createElement(ItemSlot, { stacks: [{ item }] }))
+    expect(view).toContain('href="/item/i_legacy?direction=produce&amp;lang=en_US"')
+  })
+
+  test('renders stored atlas, glint and recipe links in the collapsed shelf and expands them in the drawer', () => {
+    const anim: IconAnim = { frames: [[64, 128], [192, 128]], frameTimesMs: [40, 150] }
+    const rich = { ...summary('i_steel', 'fixture:steel@0', 'Steel'), iconAnim: anim, hasEffect: true, catalogId: 'test' }
+    expect(toItemSummary(rich)).toMatchObject({
+      modId: 'fixture', iconAtlas: 0, iconX: 64, iconY: 128, iconAnim: anim, hasEffect: true, key: 'fixture:steel@0',
+    })
+    expect(toItemSummary(rich, 'new-catalog')).toMatchObject({ id: rich.id, key: rich.key, iconAtlas: null, iconAnim: undefined })
+    const storage: Record<string, unknown> = { 'neonei.bookmarks': [rich], 'neonei.leftCollapsed': true, 'neonei.recent': [rich] }
+    vi.stubGlobal('localStorage', { getItem: (key: string) => Object.hasOwn(storage, key) ? JSON.stringify(storage[key]) : null })
+    const collapsed = renderWorkbench(createElement(SidebarLeft))
+    expect(collapsed).toContain('★1')
+    expect(collapsed).toContain('width:24px;height:24px')
+    expect(collapsed).toContain('sprite-glint')
+    expect(collapsed).toContain('href="/item/i_steel?direction=produce&amp;lang=en_US"')
+    expect(collapsed).not.toContain('Recent Items')
+    const drawer = renderWorkbench(createElement(SidebarLeft, { drawerOpen: true }))
+    expect(drawer.match(/class="nei-button nav-button"/g)).toHaveLength(5)
+    expect(drawer).toContain('width:32px;height:32px')
+    expect(drawer).toContain('class="recent-item"')
+    expect(drawer).toContain('width:20px;height:20px')
+  })
+})
+
+describe('recipe workbench views', () => {
+  const category = (fields: Partial<CategorySummary> = {}): CategorySummary => ({
+    id: 'alloy-smelter', name: '§6Alloy Smelter', plainName: 'Alloy Smelter', handler: 'fixture.FurnaceHandler',
+    adapter: 'gt5u', order: 0, locale: 'en_US', iconAtlas: null, iconX: null, iconY: null, catalysts: [], recipeCount: 30, ...fields,
+  })
+  const fixtureResources = (resources: Record<string, unknown>) => {
+    vi.spyOn(state, 'useResource').mockImplementation(parts => ({
+      data: parts ? resources[String(parts[0])] : undefined, previousData: undefined, error: undefined, loading: false, retry: vi.fn(),
+    }))
+  }
+
+  test('filters by formatted name, plain name, ID or handler, and combines text with adapter', () => {
+    const furnace = category({ id: 'firebox', name: 'Furnace', plainName: 'Furnace', adapter: 'vanilla_crafting' })
+    const smelter = category()
+    const data = [smelter, furnace]
+    expect(filterCategories(data, ' §6alloy ', '')).toEqual([smelter])
+    expect(filterCategories(data, 'Alloy', '')).toEqual([smelter])
+    expect(filterCategories(data, 'FIREBOX', '')).toEqual([furnace])
+    expect(filterCategories(data, 'furnacehandler', 'gt5u')).toEqual([smelter])
+    expect(filterCategories(data, 'alloy', 'vanilla_crafting')).toEqual([])
+    expect(filterCategories(data, '', 'vanilla_crafting')).toEqual([furnace])
+  })
+
+  test('shows the localized category search, available adapters, and matched count', () => {
+    fixtureResources({ categories: { categories: [category(), category({ id: 'firebox', adapter: 'vanilla_crafting' })] } })
+    const view = renderWorkbench(createElement(CategoryIndex), 'zh_CN', '/categories')
+    expect(view).toContain('placeholder="筛选配方分类…"')
+    expect(view).toContain('<option>gt5u</option><option>vanilla_crafting</option>')
+    expect(view).toContain('共 2 个，匹配 2 个')
+  })
+
+  const item: Item = {
+    ...summary('i_steel', 'fixture:steel@0', 'Steel'), recipeSummary: { produceCount: 2, useCount: 17 },
+    meta: 0, nbt: null, neiOrder: 0, stackLimit: 64, durability: 0, temperature: 0, isGas: false, viscosity: 0, luminosity: 0, density: 0,
+    tooltip: ['Secret Lore'], ores: ['ingotSteel', 'steelAny', 'steelAlt', 'hiddenOre'], domains: [], groupKey: 'steel-group',
+  }
+  const catalystItems = Array.from({ length: 14 }, (_, index) => summary(`i_machine${index}`, `fixture:machine@${index}`, `Machine ${index + 1}`))
+  const selected = category({ catalysts: catalystItems.map(catalyst => catalyst.id) })
+  const list: ItemRecipesPage = {
+    page: 1, limit: 12, total: 30, categories: [selected, ...Array.from({ length: 6 }, (_, index) => category({ id: `cat${index}` }))],
+    entities: Object.fromEntries(catalystItems.map(catalyst => [catalyst.id, catalyst])),
+    recipes: ['r_one', 'r_two'].map((id, order) => ({ id, order, category: selected.id, adapter: 'gt5u', grid: null, properties: {},
+      notes: [], durationTicks: 20, euPerTick: 30, voltageTier: 'LV', inputs: null, outputs: null })),
+  }
+
+  test('starts metadata collapsed with three preview chips, a remainder, and the category jump', () => {
+    fixtureResources({ item, 'item recipes': list })
+    const view = renderWorkbench(createElement(ItemDetail, { id: item.id }), 'en_US', `/item/${item.id}`)
+    expect(view).toMatch(/aria-expanded="false"[^>]*>▸ Expand details \(Lore: 1 · Ores: 4 · Domains: 0\)/)
+    expect(view.match(/class="text-chip"/g)).toHaveLength(3)
+    expect(view).toContain('class="entry-count">+2')
+    expect(view).not.toMatch(/Secret Lore|hiddenOre/)
+    expect(view).toContain('aria-label="All 7 categories…"')
+    expect(view).toContain('Stack limit: 64')
+  })
+
+  test('shares one strip for a selected category and caps individual cards on the all-categories view', () => {
+    fixtureResources({ item, 'item recipes': list, 'category recipes': { ...list, category: selected } })
+    const all = renderWorkbench(createElement(ItemDetail, { id: item.id }), 'en_US', `/item/${item.id}`)
+    expect(all.match(/class="recipe-catalysts catalyst-banner"/g)).toHaveLength(2)
+    expect(all.match(/aria-label="Show 8 more catalysts"/g)).toHaveLength(2)
+    expect(all).not.toContain('aria-label="Machine 7"')
+    const filtered = renderWorkbench(createElement(ItemDetail, { id: item.id }), 'en_US', `/item/${item.id}?category=${selected.id}`)
+    const detail = renderWorkbench(createElement(CategoryView, { id: selected.id }), 'en_US', `/category/${selected.id}`)
+    for (const view of [filtered, detail]) {
+      expect(view.match(/class="recipe-catalysts catalyst-banner"/g)).toHaveLength(1)
+      expect(view).toContain('aria-label="Show 2 more catalysts"')
+      expect(view).toContain('aria-label="Machine 12"')
+      expect(view).not.toContain('aria-label="Machine 13"')
+      expect(view.indexOf('recipe-catalysts catalyst-banner')).toBeLessThan(view.indexOf('class="recipe-list-wrap"'))
+      expect(view).toContain('class="recipe-list two-col"')
+      expect(view).toContain('class="pager pager-compact"')
+    }
   })
 })
 
