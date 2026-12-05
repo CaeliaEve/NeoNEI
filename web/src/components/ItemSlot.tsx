@@ -14,10 +14,11 @@ export interface SlotStack {
   canOpen?: boolean
 }
 
-export function ItemSlot({ stacks = [], size = 32, selected = false }: {
+export function ItemSlot({ stacks = [], size = 32, selected = false, hideSprite = false }: {
   stacks?: SlotStack[]
   size?: number
   selected?: boolean
+  hideSprite?: boolean
 }) {
   const { catalogId, href, navigate, setSlot } = useCatalog()
   const t = useText()
@@ -62,6 +63,7 @@ export function ItemSlot({ stacks = [], size = 32, selected = false }: {
     owner, item, lines, x, y, canOpen, portal: anchor.closest<HTMLDialogElement>('dialog[open]') ?? undefined, notes: slotNotes,
   })
   const path = itemPath(item.id, 'produce')
+  const hasAtlas = item.iconAtlas != null && item.iconX != null && item.iconY != null && !!catalogId
   return (
     <a className={`item-slot slot-filled${selected ? ' slot-selected' : ''}`} style={style} aria-label={label}
       href={canOpen ? href(path) : undefined} tabIndex={0}
@@ -84,8 +86,10 @@ export function ItemSlot({ stacks = [], size = 32, selected = false }: {
       }}
       onBlur={() => { setFocused(false); if (!hovered) hide() }}
     >
-      <ItemSprite icon={item} catalogId={catalogId} size={size} kind={item.kind} amount={amount} chance={chance} keep={keep} keepLabel={t('consumedAbbr')} />
-      {count > 1 && <span className="sprite-choice" aria-hidden="true">↻</span>}
+      {!(hideSprite && hasAtlas) && (
+        <ItemSprite icon={item} catalogId={catalogId} size={size} kind={item.kind} amount={amount} chance={chance} keep={keep} keepLabel={t('consumedAbbr')} />
+      )}
+      {count > 1 && !(keep && odds) && <span className="sprite-choice" aria-hidden="true">↻</span>}
     </a>
   )
 }

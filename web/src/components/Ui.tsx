@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type ComponentProps, type ReactNode } from 'react'
+import { useEffect, useId, useRef, useState, type ComponentProps, type ReactNode } from 'react'
 import {
   adapters, recipeSpecials, voltageTiers, type CategorySummary, type Entities, type ItemSummary, type Paging, type RecipeSpecial, type VoltageTier,
 } from '../api/types'
@@ -8,6 +8,7 @@ import { useCatalog, useText } from '../state'
 import { ItemSlot } from './ItemSlot'
 import { ItemSprite } from './ItemSprite'
 import { McText } from './McText'
+import { SpriteCanvas } from './SpriteCanvas'
 
 export function Link({ to, preserve = true, onClick, ...props }: Omit<ComponentProps<'a'>, 'href'> & { to: string; preserve?: boolean }) {
   const { navigate, href } = useCatalog()
@@ -134,11 +135,18 @@ export function RecipeToolbar({ data, onPage }: { data?: Paging; onPage: (page: 
   </div>
 }
 
-export function ItemGrid({ items, byPosition = false }: { items: ItemSummary[]; byPosition?: boolean }) {
-  const { route } = useCatalog()
-  return <div className="slot-grid">{items.map((item, index) => (
-    <ItemSlot key={byPosition ? index : item.id} stacks={[{ item }]} selected={route.name === 'item' && route.id === item.id} />
-  ))}</div>
+export function ItemGrid({ items, byPosition = false, canvasSprites = false }: {
+  items: ItemSummary[]; byPosition?: boolean; canvasSprites?: boolean
+}) {
+  const { route, catalogId, animations } = useCatalog()
+  const gridRef = useRef<HTMLDivElement>(null)
+  return <div ref={gridRef} className={`slot-grid${canvasSprites ? ' slot-grid-batched' : ''}`}>
+    {items.map((item, index) => (
+      <ItemSlot key={byPosition ? index : item.id} stacks={[{ item }]}
+        selected={route.name === 'item' && route.id === item.id} hideSprite={canvasSprites} />
+    ))}
+    {canvasSprites && <SpriteCanvas gridRef={gridRef} items={items} catalogId={catalogId} animations={animations} />}
+  </div>
 }
 
 export function CategoryLabel({ category, count = true }: { category: CategorySummary; count?: boolean }) {

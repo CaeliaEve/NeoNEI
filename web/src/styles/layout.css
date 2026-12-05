@@ -211,7 +211,8 @@
 .nei-page-input { width: 100%; min-height: 24px; padding: 2px 4px; text-align: center; font: 11px var(--gui-font); }
 .browser-slots { padding: 5px; border: 1px solid var(--bevel-lo); box-shadow: inset 1px 1px var(--divider); background: var(--dark-paper); }
 .item-browser > .browser-slots { flex: 1; min-height: 0; overflow: hidden; }
-.slot-grid { display: grid; grid-template-columns: repeat(auto-fill, 36px); gap: 2px; justify-content: start; }
+.slot-grid { position: relative; display: grid; grid-template-columns: repeat(auto-fill, 36px); gap: 2px; justify-content: start; }
+.slot-grid-canvas { position: absolute; inset: 0; pointer-events: none; z-index: 1; image-rendering: pixelated; }
 .item-browser .slot-grid { justify-content: center; }
 .browser-legend { margin-top: 6px; color: var(--muted); text-align: center; font-size: 11px; }
 .pager { display: flex; align-items: center; justify-content: center; gap: 4px; margin-top: 8px; }

@@ -4,6 +4,7 @@ import type { ItemPage, ItemSort, Kind, Meta } from '../api/types'
 import { pageNumber } from '../routes'
 import { useCatalog, useDebounced, useText } from '../state'
 import { clampPageInput, ItemGrid, lastPage } from './Ui'
+import { clearAtlasImageCache, warmAtlasImage } from './SpriteCanvas'
 
 const browserTokens = (input: string): string[] => input.match(/\S+/gu) ?? []
 const exclusion = /^-[\p{L}\p{Nd}\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u
@@ -13,17 +14,11 @@ const useBrowserLayoutEffect = typeof document === 'undefined' ? useEffect : use
 const MAX_CACHE = 96
 const pageCache = new Map<string, ItemPage>()
 const inflight = new Map<string, Promise<ItemPage>>()
-const warmedAtlases = new Set<string>()
 
 function warmAtlases(catalogId: string, data: ItemPage) {
   if (!catalogId || typeof Image === 'undefined') return
   for (const item of data.items) {
-    if (item.iconAtlas == null) continue
-    const src = atlasUrl(item.iconAtlas, catalogId)
-    if (warmedAtlases.has(src)) continue
-    warmedAtlases.add(src)
-    const img = new Image()
-    img.src = src
+    if (item.iconAtlas != null) warmAtlasImage(atlasUrl(item.iconAtlas, catalogId))
   }
 }
 
@@ -61,7 +56,7 @@ function loadCachedPage(key: string, catalogId: string, params: Parameters<typeo
 export function clearBrowserCache() {
   pageCache.clear()
   inflight.clear()
-  warmedAtlases.clear()
+  clearAtlasImageCache()
 }
 
 export interface WheelState {
@@ -505,7 +500,7 @@ export function ItemBrowser({ drawerOpen, onDrawerClose }: { drawerOpen?: boolea
         ) : waiting && !displayed ? (
           <p className="panel-message">{t('searching')}</p>
         ) : displayed ? (
-          displayed.items.length ? <ItemGrid items={displayed.items} byPosition /> : <p className="panel-message">{t('noItems')}</p>
+          displayed.items.length ? <ItemGrid items={displayed.items} byPosition canvasSprites /> : <p className="panel-message">{t('noItems')}</p>
         ) : loading ? (
           <p className="panel-message" role="status">{t('loading')}</p>
         ) : null}

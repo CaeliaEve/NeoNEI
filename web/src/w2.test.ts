@@ -1,4 +1,4 @@
-import { createElement, Fragment, type ReactNode } from 'react'
+import { createElement, type ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 import App, { updateWorkbenchDrawer } from './App'
@@ -9,9 +9,10 @@ import {
 } from './api/types'
 import { clearBrowserCache, ItemBrowser } from './components/ItemBrowser'
 import { ItemSlot } from './components/ItemSlot'
-import { animFrameAt, ItemSprite } from './components/ItemSprite'
+import { ItemSprite } from './components/ItemSprite'
 import { SidebarLeft } from './components/SidebarLeft'
-import { changeRecipeTier, clampPageInput, Pager, parseRecipeFilters, RecipeFilters, resetRecipeFilters } from './components/Ui'
+import { animFrameAt, animFrameIndexAt, playSprite, spriteTimeline } from './components/spriteAnimation'
+import { changeRecipeTier, clampPageInput, ItemGrid, Pager, parseRecipeFilters, RecipeFilters, resetRecipeFilters } from './components/Ui'
 import { GtSmallOres } from './domains/GtDomains'
 import { TConstructMaterials } from './domains/MagicBioDomains'
 import {
@@ -33,22 +34,7 @@ const summary = (id: string, key: string, name: string, kind: ItemSummary['kind'
   iconAtlas: 0, iconX: 64, iconY: 128, groupKey: null,
 })
 
-const spriteClock = vi.hoisted(() => ({
-  attach: undefined as ((subscribe: Parameters<typeof import('react').useSyncExternalStore>[0]) => void) | undefined,
-  useClientSnapshot: false,
-}))
-vi.mock('react', async importOriginal => {
-  const react = await importOriginal<typeof import('react')>()
-  const useSyncExternalStore: typeof react.useSyncExternalStore = (subscribe, snapshot, serverSnapshot) => {
-    spriteClock.attach?.(subscribe)
-    return react.useSyncExternalStore(subscribe, snapshot, spriteClock.useClientSnapshot ? snapshot : serverSnapshot)
-  }
-  return { ...react, useSyncExternalStore }
-})
-
 afterEach(() => {
-  spriteClock.attach = undefined
-  spriteClock.useClientSnapshot = false
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
@@ -77,7 +63,7 @@ describe('atlas effects', () => {
   })
 
   test('uses variable frame durations, clamps short frames and wraps the cycle', () => {
-    for (const [ms, frame] of [[0, 0], [39, 0], [40, 1], [189, 1], [190, 2], [205, 2], [206, 0], [246, 1]]) {
+    for (const [ms, frame] of [[-1, 2], [0, 0], [39, 0], [40, 1], [189, 1], [190, 2], [205, 2], [206, 0], [246, 1]]) {
       expect(animFrameAt(anim, ms)).toBe(anim.frames[frame])
     }
     expect(animFrameAt({ frames: [], frameTimesMs: [] }, 0)).toBeNull()
@@ -85,22 +71,35 @@ describe('atlas effects', () => {
     expect(animFrameAt({ frames: [[0, 0], [64, 0]], frameTimesMs: [50] }, 100)).toBeNull()
   })
 
-  test('moves sprite and mask together on one clock and stops when hidden or unsubscribed', () => {
+  test('paints only changed frames and runs one clock for visible sprites', () => {
     const doc = Object.assign(new EventTarget(), { visibilityState: 'visible' })
     const pending = new Map<number, FrameRequestCallback>()
+    const observed = new Set<Element>()
     const releases: (() => void)[] = []
+    let intersect: (target: Element, isIntersecting: boolean) => void = () => {}
     let nextId = 0
-    const notify = vi.fn()
     vi.stubGlobal('document', doc)
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(callback: (entries: Pick<IntersectionObserverEntry, 'target' | 'isIntersecting'>[]) => void) {
+        intersect = (target, isIntersecting) => callback([{ target, isIntersecting }])
+      }
+      observe(target: Element) { observed.add(target) }
+      unobserve(target: Element) { observed.delete(target) }
+      takeRecords() { return [] }
+      disconnect() { observed.clear() }
+    })
     vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
       pending.set(++nextId, callback)
       return nextId
     })
     vi.stubGlobal('cancelAnimationFrame', (id: number) => pending.delete(id))
     vi.spyOn(performance, 'now').mockReturnValue(0)
-    // Drive the client subscriptions while using server rendering to inspect the markup.
-    spriteClock.attach = subscribe => releases.push(subscribe(() => notify()))
-    spriteClock.useClientSnapshot = true
+    const mount = (scale: number) => {
+      const element = { style: { setProperty: vi.fn(), removeProperty: vi.fn() } }
+      const target = element as unknown as HTMLElement
+      releases.push(playSprite(target, spriteTimeline(anim)!, scale))
+      return { target, ...element.style }
+    }
     const advance = (now: number) => {
       expect(pending.size).toBe(1)
       const [id, callback] = [...pending][0]
@@ -108,24 +107,20 @@ describe('atlas effects', () => {
       callback(now)
     }
     try {
-      const initial = renderToStaticMarkup(createElement(Fragment, null, sprite(), sprite()))
-      expect(initial).toContain('background-position:-32px -64px')
-      spriteClock.attach = undefined
+      const a = mount(0.5), b = mount(0.25)
+      expect(observed.size).toBe(2)
+      expect(pending.size).toBe(0)
+      intersect(a.target, true)
+      intersect(b.target, true)
       advance(20)
-      expect(notify).not.toHaveBeenCalled()
-      advance(50)
-      expect(notify).toHaveBeenCalledTimes(2)
-      const animated = renderToStaticMarkup(sprite())
-      expect(animated).toContain('background-position:-96px -64px')
-      expect(animated).toMatch(/class="sprite-glint"[^>]+mask-position:-96px -64px/)
-      expect(animated).toContain('mask-size:1024px 1024px')
-
-      storedAnimations('false')
-      const still = renderWorkbench(sprite())
-      expect(still).toContain('background-position:-32px -64px')
-      expect(still).toMatch(/class="sprite-glint"[^>]+mask-position:-32px -64px/)
-      expect(renderToStaticMarkup(createElement(ItemSprite, { icon: { ...icon, hasEffect: false }, catalogId: 'test' })))
-        .not.toContain('sprite-glint')
+      expect(a.setProperty).toHaveBeenCalledTimes(1)
+      advance(40)
+      expect(a.setProperty).toHaveBeenLastCalledWith('--sprite-frame', '-96px -64px')
+      expect(b.setProperty).toHaveBeenLastCalledWith('--sprite-frame', '-48px -32px')
+      intersect(a.target, false)
+      advance(190)
+      expect(a.setProperty).toHaveBeenCalledTimes(2)
+      expect(b.setProperty).toHaveBeenLastCalledWith('--sprite-frame', '0px -64px')
 
       doc.visibilityState = 'hidden'
       doc.dispatchEvent(new Event('visibilitychange'))
@@ -133,13 +128,34 @@ describe('atlas effects', () => {
       doc.visibilityState = 'visible'
       doc.dispatchEvent(new Event('visibilitychange'))
       expect(pending.size).toBe(1)
+      advance(206)
+      expect(b.setProperty).toHaveBeenLastCalledWith('--sprite-frame', '-16px -32px')
+      intersect(a.target, true)
+      advance(246)
+      expect(b.setProperty).toHaveBeenLastCalledWith('--sprite-frame', '-48px -32px')
+      expect(a.setProperty).toHaveBeenCalledTimes(2)
       releases.pop()?.()
-      expect(pending.size).toBe(1)
-      releases.pop()?.()
+      expect(b.removeProperty).toHaveBeenCalledWith('--sprite-frame')
+      expect(observed.has(b.target)).toBe(false)
+      intersect(a.target, false)
       expect(pending.size).toBe(0)
     } finally {
       for (const release of releases) release()
     }
+  })
+
+  test('uses the same frame position for the atlas and the glint mask', () => {
+    const animated = renderToStaticMarkup(sprite())
+    expect(animated).toContain('background-position:var(--sprite-frame, -32px -64px)')
+    expect(animated).toMatch(/class="sprite-glint"[^>]+mask-position:var\(--sprite-frame, -32px -64px\)/)
+    expect(animated).toContain('mask-size:1024px 1024px')
+
+    storedAnimations('false')
+    const still = renderWorkbench(sprite())
+    expect(still).toContain('background-position:-32px -64px')
+    expect(still).toMatch(/class="sprite-glint"[^>]+mask-position:-32px -64px/)
+    expect(renderToStaticMarkup(createElement(ItemSprite, { icon: { ...icon, hasEffect: false }, catalogId: 'test' })))
+      .not.toContain('sprite-glint')
   })
 
   test('defaults to reduced motion and honors a saved boolean override', () => {
@@ -148,6 +164,23 @@ describe('atlas effects', () => {
     expect(renderWorkbench(createElement(App))).toContain('aria-pressed="false" title="Toggle texture animations">✦ FX Off')
     storedAnimations('true')
     expect(renderWorkbench(createElement(App))).toContain('aria-pressed="true" title="Toggle texture animations">✦ FX On')
+  })
+
+  test('renders batched canvas grids without per-slot DOM sprites while keeping links and missing fallbacks', () => {
+    expect(animFrameIndexAt(anim, 40)).toBe(1)
+    expect(animFrameIndexAt({ frames: [[0, 0]], frameTimesMs: [50] }, 0)).toBe(-1)
+    const atlasItem = { ...summary('i_water', 'fluid:water', 'Water', 'fluid'), iconAnim: anim, hasEffect: true }
+    const missingItem = { ...summary('i_missing', 'fixture:missing@0', 'Missing'), iconAtlas: null, iconX: null, iconY: null }
+    const batched = renderWorkbench(createElement(ItemGrid, { items: [atlasItem, missingItem], byPosition: true, canvasSprites: true }))
+    expect(batched).toContain('class="slot-grid slot-grid-batched"')
+    expect(batched).toContain('class="slot-grid-canvas"')
+    expect(batched).toContain('href="/item/i_water?direction=produce&amp;lang=en_US"')
+    expect(batched).toContain('aria-label="Water"')
+    expect(batched).not.toContain('class="sprite-glint"')
+    expect(batched).toContain('class="sprite-pixels sprite-missing">?')
+
+    const badges = renderToStaticMarkup(createElement(ItemSprite, { icon, catalogId: 'test', amount: 4, chance: 2500, keep: true }))
+    expect(badges).toContain('class="sprite-chance sprite-chance-top sprite-chance-right"')
   })
 })
 
