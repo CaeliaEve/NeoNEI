@@ -22,7 +22,7 @@ type alphaSheet struct{ *image.NRGBA }
 
 func (alphaSheet) Opaque() bool { return false }
 
-func packAtlases(input, dir string) (map[string]position, int, error) {
+func packAtlases(inputs []string, dir string) (map[string]position, int, error) {
 	if err := os.Mkdir(dir, 0755); err != nil {
 		return nil, 0, err
 	}
@@ -48,13 +48,13 @@ func packAtlases(input, dir string) (map[string]position, int, error) {
 		count++
 		return nil
 	}
-	err := dump.ReadIconsTar(input, func(key string, r io.Reader) error {
+	addIcon := func(key string, r io.Reader) error {
+		if _, exists := positions[key]; exists {
+			return nil
+		}
 		icon, err := png.Decode(r)
 		if err != nil {
 			return err
-		}
-		if _, exists := positions[key]; exists {
-			return nil
 		}
 		cell := len(positions) % (cellsPerSide * cellsPerSide)
 		if cell == 0 {
@@ -72,9 +72,12 @@ func packAtlases(input, dir string) (map[string]position, int, error) {
 		}
 		positions[key] = p
 		return nil
-	})
-	if err == nil {
-		err = flush()
 	}
+	for _, input := range inputs {
+		if err := dump.ReadIconsTar(input, addIcon); err != nil {
+			return positions, count, err
+		}
+	}
+	err := flush()
 	return positions, count, err
 }

@@ -307,6 +307,13 @@ func (c *loader) domain(v dump.DomainRecord) error {
 	if len(data) == 0 {
 		data = json.RawMessage("null")
 	}
+	if v.Domain == "structures" {
+		var err error
+		data, err = c.resolveStructureModels(data)
+		if err != nil {
+			return fmt.Errorf("structure %q models: %w", v.ID, err)
+		}
+	}
 	search := v.SearchText
 	for _, text := range []string{v.Name, v.SearchText} {
 		if store.CJKChars(text) == "" {
@@ -324,6 +331,54 @@ func (c *loader) domain(v dump.DomainRecord) error {
 		}
 	}
 	return nil
+}
+
+func (c *loader) resolveStructureModels(data json.RawMessage) (json.RawMessage, error) {
+	if raw := bytes.TrimSpace(data); len(raw) == 0 || raw[0] != '{' {
+		return data, nil
+	}
+	// Keep untouched fields as raw JSON so geometry and other numbers retain their precision.
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return nil, err
+	}
+	raw := bytes.TrimSpace(fields["models"])
+	if len(raw) == 0 || raw[0] != '[' {
+		return data, nil
+	}
+	var models [][]map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &models); err != nil {
+		return nil, err
+	}
+	changed := false
+	for _, model := range models {
+		for _, quad := range model {
+			texture, ok := quad["t"]
+			if !ok {
+				continue
+			}
+			var key string
+			if err := json.Unmarshal(texture, &key); err != nil {
+				return nil, err
+			}
+			delete(quad, "t")
+			if p, ok := c.icons[key]; ok {
+				quad["a"] = fmt.Appendf(nil, "[%d,%d,%d]", p.atlas, p.x, p.y)
+			} else {
+				delete(quad, "a")
+			}
+			changed = true
+		}
+	}
+	if !changed {
+		return data, nil
+	}
+	raw, err := json.Marshal(models)
+	if err != nil {
+		return nil, err
+	}
+	fields["models"] = raw
+	return json.Marshal(fields)
 }
 
 var formattingCode = regexp.MustCompile(`§[0-9a-fk-orA-FK-OR]`)

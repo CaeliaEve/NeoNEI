@@ -29,19 +29,50 @@ export function resolveEntity(entities: Entities, ref: string | null | undefined
 export type Point = [x: number, y: number, z: number]
 export type Voxel = { x: number; y: number; z: number; paletteIndex: number }
 export type LayerMode = 'all' | 'stack' | 'single'
+type QuadVertex = [x: number, y: number, z: number, u: number, v: number]
+export type StructureQuad = {
+  a?: [atlas: number, x: number, y: number]
+  p: 0 | 1
+  q: [...QuadVertex, ...QuadVertex, ...QuadVertex, ...QuadVertex]
+  c?: number
+  vc?: [number, number, number, number]
+}
 export type StructureLayout = {
   dimensions: Point
   controllerPos: Point | null
   palette: (string | null)[]
+  models?: (StructureQuad[] | null)[]
   voxels: Voxel[]
   voxelsTruncated: boolean
 }
 
 const MAX_VOXELS = 16_384
+const ATLAS_SIDE = 2048
+export const STRUCTURE_TILE_SIDE = 64
 const whole = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+const packedColor = (value: unknown): value is number => whole(value) && value <= 0xffffffff
 function point(value: unknown): Point | null {
   const coords = array(value)
   return coords.length === 3 && coords.every(whole) ? [coords[0], coords[1], coords[2]] : null
+}
+
+function parseStructureQuad(value: unknown): StructureQuad | null {
+  const { a, p, q, c, vc } = object(value)
+  if (p !== 0 && p !== 1) return null
+  const rawVertices = array(q)
+  if (rawVertices.length !== 20) return null
+  const vertices = Array.from(rawVertices)
+  if (!vertices.every(vertex => numeric(vertex) !== undefined)) return null
+  const quad: StructureQuad = { p, q: vertices as StructureQuad['q'] }
+  const atlasRef = array(a)
+  const [atlas, x, y] = atlasRef
+  if (atlasRef.length === 3 && whole(atlas) && whole(x) && whole(y)
+    && x <= ATLAS_SIDE - STRUCTURE_TILE_SIDE && y <= ATLAS_SIDE - STRUCTURE_TILE_SIDE) quad.a = [atlas, x, y]
+  if (packedColor(c)) quad.c = c
+  const vertexColors = array(vc)
+  const [c0, c1, c2, c3] = vertexColors
+  if (vertexColors.length === 4 && packedColor(c0) && packedColor(c1) && packedColor(c2) && packedColor(c3)) quad.vc = [c0, c1, c2, c3]
+  return quad
 }
 
 export function parseStructureVoxels(value: unknown): StructureLayout {
@@ -53,7 +84,12 @@ export function parseStructureVoxels(value: unknown): StructureLayout {
   const packed = array(data.voxels)
   const voxelsTruncated = data.voxelsTruncated === true || packed.length > MAX_VOXELS * 4
   // Keep original palette indices even if an individual entry is malformed.
-  const palette = array(data.palette).map(ref => string(ref).trim() ? string(ref) : null)
+  const palette = Array.from(array(data.palette), ref => string(ref).trim() ? string(ref) : null)
+  const rawModels = data.models
+  const models = Array.isArray(rawModels) ? palette.map((_, index) => {
+    const model = rawModels[index]
+    return Array.isArray(model) ? model.map(parseStructureQuad).filter(quad => quad !== null) : null
+  }) : undefined
   const voxels: Voxel[] = []
   if (!voxelsTruncated) {
     for (let i = 0; i + 3 < packed.length; i += 4) {
@@ -63,7 +99,37 @@ export function parseStructureVoxels(value: unknown): StructureLayout {
       }
     }
   }
-  return { dimensions, controllerPos, palette, voxels, voxelsTruncated }
+  return { dimensions, controllerPos, palette, ...(models && { models }), voxels, voxelsTruncated }
+}
+
+export function structureQuads(layout: StructureLayout, paletteIndex: number): StructureQuad[] | null {
+  const quads = layout.models?.[paletteIndex]
+  return quads?.length ? quads : null
+}
+
+function linearChannel(byte: number) {
+  const srgb = byte / 255
+  return srgb <= 0.04045 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4
+}
+
+export function unpackStructureColor(rgba: number): [r: number, g: number, b: number, alpha: number] {
+  return [linearChannel(rgba >>> 24), linearChannel((rgba >>> 16) & 0xff), linearChannel((rgba >>> 8) & 0xff), (rgba & 0xff) / 255]
+}
+
+export function structureAtlasUv(x: number, y: number, u: number, v: number): [u: number, v: number] {
+  // With flipY disabled, v = 0 is the top of both the sprite and the atlas.
+  const inCell = (uv: number) => 0.5 + Math.min(1, Math.max(0, uv)) * (STRUCTURE_TILE_SIDE - 1)
+  return [(x + inCell(u)) / ATLAS_SIDE, (y + inCell(v)) / ATLAS_SIDE]
+}
+
+const QUAD_TRIANGLES = [0, 1, 2, 0, 2, 3] as const
+export function triangulateStructureQuad(q: StructureQuad['q']): { indices: typeof QUAD_TRIANGLES; normal: Point } {
+  // The cross product of the diagonals sums the two triangle area normals.
+  const ax = q[10] - q[0], ay = q[11] - q[1], az = q[12] - q[2]
+  const bx = q[15] - q[5], by = q[16] - q[6], bz = q[17] - q[7]
+  const x = ay * bz - az * by, y = az * bx - ax * bz, z = ax * by - ay * bx
+  const length = Math.hypot(x, y, z)
+  return { indices: QUAD_TRIANGLES, normal: length ? [x / length, y / length, z / length] : [0, 0, 0] }
 }
 
 export function isLayerVisible(y: number, mode: LayerMode, layer: number) {

@@ -45,6 +45,15 @@ func Compile(opts Options) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	inputs := []string{icons}
+	blockTextures := filepath.Join(opts.DumpDir, "block_textures.tar")
+	if info, err := os.Stat(blockTextures); err == nil {
+		if info.Mode().IsRegular() {
+			inputs = append(inputs, blockTextures)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
 	base := m.DumpID
 	if base == "" {
 		base = "catalog"
@@ -65,7 +74,7 @@ func Compile(opts Options) (*Result, error) {
 		}
 	}()
 
-	positions, atlasCount, err := packAtlases(icons, filepath.Join(staging, "atlases"))
+	positions, atlasCount, err := packAtlases(inputs, filepath.Join(staging, "atlases"))
 	if err != nil {
 		return nil, fmt.Errorf("pack icons: %w", err)
 	}

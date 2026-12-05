@@ -493,19 +493,26 @@ func fixture(t *testing.T) compile.Options {
 
 func writeIcons(t *testing.T, path string) {
 	t.Helper()
-	f := must(os.Create(path))(t)
-	tw := tar.NewWriter(f)
 	square, small := image.NewNRGBA(image.Rect(0, 0, 64, 64)), image.NewNRGBA(image.Rect(0, 0, 2, 1))
 	square.SetNRGBA(0, 0, color.NRGBA{R: 120, G: 75, B: 30, A: 128})
 	small.SetNRGBA(0, 0, color.NRGBA{R: 255, A: 255})
 	small.SetNRGBA(1, 0, color.NRGBA{B: 255, A: 255})
-	for _, icon := range []struct {
-		name string
-		img  image.Image
-	}{{"i_steel.png", square}, {"f_molten.png", small}} {
+	writeIconTar(t, path, tarIcon{"i_steel", square}, tarIcon{"f_molten", small})
+}
+
+type tarIcon struct {
+	key string
+	img image.Image
+}
+
+func writeIconTar(t *testing.T, path string, icons ...tarIcon) {
+	t.Helper()
+	f := must(os.Create(path))(t)
+	tw := tar.NewWriter(f)
+	for _, icon := range icons {
 		var raw bytes.Buffer
 		check(t, png.Encode(&raw, icon.img))
-		check(t, tw.WriteHeader(&tar.Header{Name: icon.name, Mode: 0644, Size: int64(raw.Len()), Format: tar.FormatUSTAR}))
+		check(t, tw.WriteHeader(&tar.Header{Name: icon.key + ".png", Mode: 0644, Size: int64(raw.Len()), Format: tar.FormatUSTAR}))
 		_, err := tw.Write(raw.Bytes())
 		check(t, err)
 	}

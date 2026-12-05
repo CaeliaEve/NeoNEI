@@ -5,17 +5,20 @@ import { atlasUrl } from '../api/client'
 import type { Entities } from '../api/types'
 import { McText } from '../components/McText'
 import { useCatalog, useText } from '../state'
-import { isLayerVisible, resolveEntity, type LayerMode, type StructureLayout, type Voxel } from './helpers'
+import {
+  isLayerVisible, resolveEntity, STRUCTURE_TILE_SIDE, structureAtlasUv, structureQuads, triangulateStructureQuad,
+  unpackStructureColor, type LayerMode, type StructureLayout, type StructureQuad, type Voxel,
+} from './helpers'
 import type { PreviewProps } from './StructureView'
 
 type Display = { mode: LayerMode; layer: number; wireframe: boolean; selected: string | null }
 type Hover = { name: string; voxel: Voxel; left: number; top: number }
+type BlockMesh = THREE.InstancedMesh<THREE.BufferGeometry, THREE.MeshLambertMaterial>
 type Bucket = {
   key: string; name: string; voxels: Voxel[]; shown: Voxel[]
-  mesh: THREE.InstancedMesh<THREE.BoxGeometry, THREE.MeshLambertMaterial>
+  meshes: BlockMesh[]
 }
 type Preview = { update: (display: Display) => void; reset: () => void; dispose: () => void }
-const tile = 64
 
 function fallbackColor(key: string) {
   let hash = 2166136261
@@ -31,6 +34,53 @@ function loadAtlas(url: string) {
     image.onerror = () => resolve(null)
     image.src = url
   })
+}
+
+function quadGeometry(quads: StructureQuad[]) {
+  const positions: number[] = [], normals: number[] = [], uvs: number[] = [], colors: number[] = [], indices: number[] = []
+  let minAlpha = 1, maxAlpha = 0
+  // Nudge coplanar GT overlay layers outward along their face normal so screens and hatches never Z-fight.
+  const layerCounts = new Map<string, number>()
+  for (const { q, a, c, vc } of quads) {
+    const { indices: triangles, normal } = triangulateStructureQuad(q)
+    const cx = Math.round((q[0] + q[5] + q[10] + q[15]) * 250)
+    const cy = Math.round((q[1] + q[6] + q[11] + q[16]) * 250)
+    const cz = Math.round((q[2] + q[7] + q[12] + q[17]) * 250)
+    const nx = Math.round(normal[0] * 100), ny = Math.round(normal[1] * 100), nz = Math.round(normal[2] * 100)
+    const planeKey = `${cx},${cy},${cz}:${nx},${ny},${nz}`
+    const layer = layerCounts.get(planeKey) ?? 0
+    layerCounts.set(planeKey, layer + 1)
+    const nudge = layer * 0.0015
+    const first = positions.length / 3
+    const baseColor = unpackStructureColor(c ?? 0xffffffff)
+    for (let vertex = 0; vertex < 4; vertex++) {
+      const offset = vertex * 5
+      positions.push(
+        q[offset] - 0.5 + normal[0] * nudge,
+        q[offset + 1] - 0.5 + normal[1] * nudge,
+        q[offset + 2] - 0.5 + normal[2] * nudge,
+      )
+      normals.push(...normal)
+      const u = q[offset + 3], v = q[offset + 4]
+      uvs.push(...(a ? structureAtlasUv(a[1], a[2], u, v) : [u, v]))
+      const color = vc ? unpackStructureColor(vc[vertex]) : baseColor
+      colors.push(...color)
+      minAlpha = Math.min(minAlpha, color[3])
+      maxAlpha = Math.max(maxAlpha, color[3])
+    }
+    for (const vertex of triangles) indices.push(first + vertex)
+  }
+  // Three multiplies vertex alpha by material opacity. Apply a shared alpha once,
+  // or keep it per vertex if quads in this batch have different opacities.
+  const opacity = quads[0].p === 1 && minAlpha === maxAlpha ? minAlpha : 1
+  if (opacity !== 1) for (let i = 3; i < colors.length; i += 4) colors[i] = 1
+  const geometry = new THREE.BufferGeometry()
+  geometry.setIndex(indices)
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3))
+  geometry.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3))
+  geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2))
+  geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 4))
+  return { geometry, opacity }
 }
 
 function makePreview(host: HTMLDivElement, layout: StructureLayout, entities: Entities, catalogId: string,
@@ -104,11 +154,56 @@ function makePreview(host: HTMLDivElement, layout: StructureLayout, entities: En
     resize()
     reset()
 
-    const geometry = new THREE.BoxGeometry(1, 1, 1)
+    const cube = new THREE.BoxGeometry(1, 1, 1)
+    cleanups.push(() => cube.dispose())
     const buckets: Bucket[] = []
+    const byMesh = new Map<THREE.Object3D, Bucket>()
     const atlasImages = new Map<number, Promise<HTMLImageElement | null>>()
+    const atlasTextures = new Map<number, Promise<THREE.Texture | null>>()
+    const getAtlasImage = (index: number) => {
+      let pending = atlasImages.get(index)
+      if (!pending) {
+        pending = loadAtlas(atlasUrl(index, catalogId))
+        atlasImages.set(index, pending)
+      }
+      return pending
+    }
+    const getAtlasTexture = (index: number) => {
+      let pending = atlasTextures.get(index)
+      if (!pending) {
+        pending = getAtlasImage(index).then(image => {
+          if (!image || disposed) return null
+          const texture = new THREE.Texture(image)
+          cleanups.push(() => texture.dispose())
+          texture.flipY = false
+          texture.magFilter = texture.minFilter = THREE.NearestFilter
+          texture.generateMipmaps = false
+          texture.colorSpace = THREE.SRGBColorSpace
+          texture.wrapS = texture.wrapT = THREE.ClampToEdgeWrapping
+          texture.needsUpdate = true
+          return texture
+        }).catch(() => null)
+        atlasTextures.set(index, pending)
+      }
+      return pending
+    }
+    const setMap = (material: THREE.MeshLambertMaterial, texture: THREE.Texture) => {
+      material.map = texture
+      material.needsUpdate = true
+      renderSoon()
+    }
+    const addMesh = (bucket: Bucket, geometry: THREE.BufferGeometry, material: THREE.MeshLambertMaterial, renderOrder = 0) => {
+      cleanups.push(() => material.dispose())
+      const mesh = new THREE.InstancedMesh(geometry, material, bucket.voxels.length)
+      cleanups.push(() => mesh.dispose())
+      mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage)
+      mesh.renderOrder = renderOrder
+      scene.add(mesh)
+      bucket.meshes.push(mesh)
+      byMesh.set(mesh, bucket)
+    }
+
     const byPalette = new Map<number, Voxel[]>()
-    cleanups.push(() => geometry.dispose())
     for (const voxel of layout.voxels) {
       const group = byPalette.get(voxel.paletteIndex)
       if (group) group.push(voxel)
@@ -117,19 +212,40 @@ function makePreview(host: HTMLDivElement, layout: StructureLayout, entities: En
     for (const [index, voxels] of byPalette) {
       const ref = layout.palette[index]!
       const item = resolveEntity(entities, ref)
+      const bucket: Bucket = { key: item?.id ?? ref, name: item?.name ?? ref, voxels, shown: [], meshes: [] }
+      buckets.push(bucket)
+      const quads = structureQuads(layout, index)
+      if (quads) {
+        const batches = new Map<string, StructureQuad[]>()
+        for (const quad of quads) {
+          const key = `${quad.p}:${quad.a?.[0] ?? ''}`
+          const batch = batches.get(key)
+          if (batch) batch.push(quad)
+          else batches.set(key, [quad])
+        }
+        for (const batch of batches.values()) {
+          const [{ p, a }] = batch
+          const { geometry, opacity } = quadGeometry(batch)
+          cleanups.push(() => geometry.dispose())
+          const material = new THREE.MeshLambertMaterial({
+            vertexColors: true,
+            side: THREE.DoubleSide,
+            ...(p === 1 ? { transparent: true, depthWrite: false, opacity } : { alphaTest: 0.1 }),
+          })
+          addMesh(bucket, geometry, material, p)
+          if (a) void getAtlasTexture(a[0]).then(texture => {
+            if (texture && !disposed) setMap(material, texture)
+          })
+        }
+        continue
+      }
+
       const material = new THREE.MeshLambertMaterial({ color: fallbackColor(ref) })
-      const mesh = new THREE.InstancedMesh(geometry, material, voxels.length)
-      scene.add(mesh)
-      buckets.push({ key: item?.id ?? ref, name: item?.name ?? ref, voxels, shown: [], mesh })
-      cleanups.push(() => { mesh.dispose(); material.map?.dispose(); material.dispose() })
+      addMesh(bucket, cube, material)
       if (item?.iconAtlas == null || item.iconX == null || item.iconY == null || item.iconX < 0 || item.iconY < 0) continue
       const { iconAtlas, iconX, iconY } = item
-      let pending = atlasImages.get(iconAtlas)
-      if (!pending) {
-        pending = loadAtlas(atlasUrl(iconAtlas, catalogId))
-        atlasImages.set(iconAtlas, pending)
-      }
-      void pending.then(image => {
+      void getAtlasImage(iconAtlas).then(image => {
+        const tile = STRUCTURE_TILE_SIDE
         if (!image || disposed || iconX + tile > image.naturalWidth || iconY + tile > image.naturalHeight) return
         const face = document.createElement('canvas')
         face.width = face.height = tile
@@ -140,19 +256,18 @@ function makePreview(host: HTMLDivElement, layout: StructureLayout, entities: En
         crop.fillRect(0, 0, tile, tile)
         crop.drawImage(image, iconX, iconY, tile, tile, 0, 0, tile, tile)
         const texture = new THREE.CanvasTexture(face)
-        texture.magFilter = THREE.NearestFilter
-        texture.minFilter = THREE.NearestFilter
+        cleanups.push(() => texture.dispose())
+        texture.magFilter = texture.minFilter = THREE.NearestFilter
         texture.generateMipmaps = false
         texture.colorSpace = THREE.SRGBColorSpace
-        material.map = texture
         material.color.set('#ffffff')
-        material.needsUpdate = true
-        renderSoon()
+        setMap(material, texture)
       }).catch(() => { /* An unusable tile leaves the deterministic color in place. */ })
     }
 
     const controller = layout.controllerPos && new THREE.LineSegments(
-      new THREE.EdgesGeometry(geometry), new THREE.LineBasicMaterial({ color: '#ffdf78', depthTest: false }),
+      new THREE.EdgesGeometry(cube),
+      new THREE.LineBasicMaterial({ color: '#ffdf78', transparent: true, depthTest: false, depthWrite: false }),
     )
     if (controller && layout.controllerPos) {
       controller.position.set(...layout.controllerPos)
@@ -169,16 +284,25 @@ function makePreview(host: HTMLDivElement, layout: StructureLayout, entities: En
       for (const bucket of buckets) {
         if (sliced) {
           const shown = bucket.shown = bucket.voxels.filter(voxel => isLayerVisible(voxel.y, display.mode, display.layer))
-          shown.forEach((voxel, i) => bucket.mesh.setMatrixAt(i, matrix.makeTranslation(voxel.x, voxel.y, voxel.z)))
-          bucket.mesh.count = shown.length
-          bucket.mesh.visible = shown.length > 0
-          bucket.mesh.instanceMatrix.needsUpdate = true
-          bucket.mesh.computeBoundingSphere()
+          shown.forEach((voxel, i) => {
+            matrix.makeTranslation(voxel.x, voxel.y, voxel.z)
+            for (const mesh of bucket.meshes) mesh.setMatrixAt(i, matrix)
+          })
         }
-        const material = bucket.mesh.material
-        material.emissive.set(bucket.key === display.selected ? '#ebad40' : '#000000')
-        material.emissiveIntensity = 0.65
-        material.wireframe = display.wireframe
+        for (const mesh of bucket.meshes) {
+          if (sliced) {
+            mesh.count = bucket.shown.length
+            mesh.visible = mesh.count > 0
+            if (mesh.visible) {
+              mesh.instanceMatrix.needsUpdate = true
+              mesh.computeBoundingSphere()
+            }
+          }
+          const material = mesh.material
+          material.emissive.set(bucket.key === display.selected ? '#ebad40' : '#000000')
+          material.emissiveIntensity = 0.65
+          material.wireframe = display.wireframe
+        }
       }
       lastDisplay = display
       if (controller && layout.controllerPos) controller.visible = isLayerVisible(layout.controllerPos[1], display.mode, display.layer)
@@ -186,7 +310,6 @@ function makePreview(host: HTMLDivElement, layout: StructureLayout, entities: En
       renderSoon()
     }
 
-    const byMesh = new Map(buckets.map(bucket => [bucket.mesh as THREE.Object3D, bucket]))
     const raycaster = new THREE.Raycaster()
     const pointer = new THREE.Vector2()
     const pick = (event: PointerEvent) => {
@@ -197,7 +320,7 @@ function makePreview(host: HTMLDivElement, layout: StructureLayout, entities: En
       pointer.set(left / bounds.width * 2 - 1, 1 - top / bounds.height * 2)
       camera.updateMatrixWorld()
       raycaster.setFromCamera(pointer, camera)
-      const hit = raycaster.intersectObjects(buckets.flatMap(bucket => bucket.mesh.visible ? [bucket.mesh] : []), false)[0]
+      const hit = raycaster.intersectObjects(buckets.flatMap(bucket => bucket.shown.length ? bucket.meshes : []), false)[0]
       if (!hit || hit.instanceId === undefined) return null
       const bucket = byMesh.get(hit.object)
       const voxel = bucket?.shown[hit.instanceId]
