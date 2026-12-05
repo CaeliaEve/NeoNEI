@@ -1,7 +1,7 @@
 import { VoltageBadge } from '../components/VoltageBadge'
 import { useText } from '../state'
 import { CraftingGrid } from './GridRecipe'
-import { Aspects, InputSlots, number, OutputSlots, PropertyList, RecipeArrow, ticks, type RecipeProps } from './parts'
+import { Aspects, InputSlots, number, OutputSlots, PropertyList, RecipeArrow, ticks, VendingConditions, type RecipeProps } from './parts'
 
 export function MachineRecipe(props: RecipeProps) {
   const t = useText()
@@ -28,6 +28,7 @@ export function MachineRecipe(props: RecipeProps) {
       {recipe.euPerTick !== null && recipe.durationTicks !== null && <span>{t('totalEu', { amount: number(recipe.euPerTick * recipe.durationTicks) })}</span>}
     </div>}
     <Aspects recipe={recipe} />
+    <VendingConditions recipe={recipe} />
     <PropertyList recipe={recipe} omit={['aspects']} />
   </>
 }

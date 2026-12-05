@@ -88,6 +88,7 @@ func TestWebHandlerFiles(t *testing.T) {
 		{http.MethodGet, "/about%20this%20build.txt", http.StatusOK, txt, "", ""},
 		{http.MethodGet, "/license", http.StatusOK, txt, "", ""},
 		{http.MethodGet, "/item/i_123?lang=en_US", http.StatusOK, webIndexHTML, "no-cache", ""},
+		{http.MethodGet, "/domains/structures/sl%3AWayofTime.alchemicalWizardry.common.tileEntity.TEAltar", http.StatusOK, webIndexHTML, "no-cache", ""},
 		{http.MethodGet, "/domains/structures/1000", http.StatusOK, webIndexHTML, "no-cache", ""},
 		{http.MethodGet, "/domains/gt_oreveins/ore.mix.gtpp1", http.StatusOK, webIndexHTML, "no-cache", ""},
 		{http.MethodGet, "/domains/mobs_drops/Thaumcraft.EldritchGolem", http.StatusOK, webIndexHTML, "no-cache", ""},

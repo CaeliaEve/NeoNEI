@@ -1,8 +1,10 @@
-import type { CategorySummary, RecipeSummary } from '../api/types'
+import type { CategorySummary, Entities, RecipeSummary } from '../api/types'
 import { ItemSlot } from '../components/ItemSlot'
 import { McText } from '../components/McText'
 import { CategoryLabel, Link } from '../components/Ui'
-import { categoryPath } from '../routes'
+import { resolveEntity } from '../domains/helpers'
+import type { domainKeys } from '../i18n'
+import { categoryPath, domainPath, withQuery } from '../routes'
 import { useText } from '../state'
 import { AltarRecipe } from './AltarRecipe'
 import { GridRecipe } from './GridRecipe'
@@ -22,11 +24,44 @@ export function recipeLayout(recipe: Pick<RecipeSummary, 'adapter' | 'category' 
 }
 
 const layouts = { grid: GridRecipe, machine: MachineRecipe, altar: AltarRecipe }
+const domainHandlers = {
+  'blockrenderer6343.integration.gregtech.GTNEIMultiblockHandler': 'structures',
+  'blockrenderer6343.integration.structurelib.StructureCompatNEIHandler': 'structures',
+  StructureCompatNEIHandler: 'structures',
+  'gtneioreplugin.plugin.gregtech5.PluginGT5VeinStat': 'gt_oreveins',
+  'gtneioreplugin.plugin.gregtech5.PluginGT5SmallOreStat': 'gt_small_ores',
+  'gtneioreplugin.plugin.gregtech5.PluginGT5UndergroundFluid': 'gt_underground_fluids',
+  'com.kuba6000.mobsinfo.nei.MobHandler': 'mobs_drops',
+  'tconstruct.plugins.nei.RecipeHandlerToolMaterials': 'tconstruct_materials',
+} satisfies Record<string, (typeof domainKeys)[number]>
+
+function handlerDomain(id: string) {
+  if (Object.hasOwn(domainHandlers, id)) return domainHandlers[id as keyof typeof domainHandlers]
+  if (id.startsWith('com.gtnewhorizon.cropsnh.compatibility.NEI.')) return 'cropsnh_crops'
+  if (/^net\.bdew\.neiaddons\..*BreedingHandler$|(?:^|\.)BBABGuiRecipeTreeHandler$/.test(id)) return 'genetics_mutations'
+}
+
+export function recipeDomainLink(recipe: Pick<RecipeSummary, 'category' | 'inputs' | 'outputs'>, entities: Entities, handler = '') {
+  const domain = handlerDomain(recipe.category) ?? handlerDomain(handler)
+  if (!domain) return null
+  const refs = [
+    ...(recipe.inputs ?? []).flatMap(input => (input.choices ?? []).map(choice => choice.key)),
+    ...(recipe.outputs ?? []).map(output => output.key),
+  ]
+  for (const ref of refs) {
+    const item = resolveEntity(entities, ref)
+    const id = item && item.id !== item.key ? item.id : /^[if]_[\w-]+$/.test(ref) ? ref : null
+    if (id) return withQuery(domainPath(domain), { item: id })
+  }
+  return domainPath(domain)
+}
+
 export function RecipeCard({ category, recipe, entities }: RecipeProps & { category?: CategorySummary }) {
   const t = useText()
   const layout = recipeLayout(recipe, category?.handler)
   const LayoutBody = layouts[layout]
   const fake = properties(recipe).fake === true
+  const domain = recipeDomainLink(recipe, entities, category?.handler)
   return (
     <article className="recipe-card" data-layout={layout}>
       <header className="recipe-heading">
@@ -35,6 +70,7 @@ export function RecipeCard({ category, recipe, entities }: RecipeProps & { categ
         </Link></h3>
         <div className="recipe-tags">{fake && <span className="fake-tag" title={t('fakeHint')}>{t('fake')}</span>}
           <span className="adapter-tag">{recipe.adapter}</span>
+          {domain && <Link className="nei-button mini" to={domain}>{t('openInDomain')}</Link>}
         </div>
       </header>
       <LayoutBody recipe={recipe} entities={entities} />

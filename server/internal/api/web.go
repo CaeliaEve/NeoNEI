@@ -71,7 +71,8 @@ func isStaticAssetPath(name string) bool {
 func serveWebFile(w http.ResponseWriter, r *http.Request, root *os.Root, name string) error {
 	local, err := filepath.Localize(name)
 	if err != nil {
-		return err
+		// Unrepresentable OS filenames (e.g. colons in SPA routes on Windows) cannot match any static file.
+		return fs.ErrNotExist
 	}
 	// Skip directories and special files, including FIFOs that can block on open.
 	info, err := root.Stat(local)

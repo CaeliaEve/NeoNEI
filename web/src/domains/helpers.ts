@@ -37,9 +37,21 @@ export type StructureQuad = {
   c?: number
   vc?: [number, number, number, number]
 }
+export type StructureVariant = {
+  tier: number
+  dimensions: Point
+  totalBlocks: number
+  controllerPos: Point | null
+  blockCounts: { item: string; count: number }[]
+  voxels: Voxel[]
+}
 export type StructureLayout = {
   dimensions: Point
   controllerPos: Point | null
+  controllerFacing: 'NORTH' | 'SOUTH' | 'EAST' | 'WEST' | null
+  maxTier: number
+  channels: { name: string; min: number; max: number }[]
+  variants: StructureVariant[]
   palette: (string | null)[]
   models?: (StructureQuad[] | null)[]
   voxels: Voxel[]
@@ -50,10 +62,11 @@ const MAX_VOXELS = 16_384
 const ATLAS_SIDE = 2048
 export const STRUCTURE_TILE_SIDE = 64
 const whole = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+const positive = (value: unknown): value is number => whole(value) && value > 0
 const packedColor = (value: unknown): value is number => whole(value) && value <= 0xffffffff
 function point(value: unknown): Point | null {
-  const coords = array(value)
-  return coords.length === 3 && coords.every(whole) ? [coords[0], coords[1], coords[2]] : null
+  const [x, y, z, ...rest] = array(value)
+  return !rest.length && whole(x) && whole(y) && whole(z) ? [x, y, z] : null
 }
 
 function parseStructureQuad(value: unknown): StructureQuad | null {
@@ -75,21 +88,12 @@ function parseStructureQuad(value: unknown): StructureQuad | null {
   return quad
 }
 
-export function parseStructureVoxels(value: unknown): StructureLayout {
-  const data = object(value)
-  const dimensions = point(data.dimensions) ?? [0, 0, 0]
+function parseLayout(data: DataObject, dimensions: Point, palette: StructureLayout['palette']) {
   const rawController = point(data.controllerPos)
   const within = (pos: Point) => pos.every((coordinate, axis) => coordinate < dimensions[axis])
   const controllerPos = rawController && within(rawController) ? rawController : null
   const packed = array(data.voxels)
   const voxelsTruncated = data.voxelsTruncated === true || packed.length > MAX_VOXELS * 4
-  // Keep original palette indices even if an individual entry is malformed.
-  const palette = Array.from(array(data.palette), ref => string(ref).trim() ? string(ref) : null)
-  const rawModels = data.models
-  const models = Array.isArray(rawModels) ? palette.map((_, index) => {
-    const model = rawModels[index]
-    return Array.isArray(model) ? model.map(parseStructureQuad).filter(quad => quad !== null) : null
-  }) : undefined
   const voxels: Voxel[] = []
   if (!voxelsTruncated) {
     for (let i = 0; i + 3 < packed.length; i += 4) {
@@ -99,7 +103,65 @@ export function parseStructureVoxels(value: unknown): StructureLayout {
       }
     }
   }
-  return { dimensions, controllerPos, palette, ...(models && { models }), voxels, voxelsTruncated }
+  return { controllerPos, voxels, voxelsTruncated }
+}
+
+function parseVariants(value: unknown, palette: StructureLayout['palette']): StructureVariant[] {
+  const variants: StructureVariant[] = []
+  const tiers = new Set<number>()
+  for (const entry of array(value)) {
+    const data = object(entry)
+    const { tier, totalBlocks } = data
+    const dimensions = point(data.dimensions)
+    if (!positive(tier) || tiers.has(tier) || !dimensions || !whole(totalBlocks)
+      || !Array.isArray(data.blockCounts) || !Array.isArray(data.voxels)) return []
+    const { controllerPos, voxels, voxelsTruncated } = parseLayout(data, dimensions, palette)
+    if (voxelsTruncated || voxels.length * 4 !== data.voxels.length) return []
+    const blockCounts = []
+    for (const row of data.blockCounts) {
+      const { item, count } = object(row)
+      if (typeof item !== 'string' || !item.trim() || !whole(count)) return []
+      blockCounts.push({ item, count })
+    }
+    tiers.add(tier)
+    variants.push({ tier, dimensions, totalBlocks, controllerPos, blockCounts, voxels })
+  }
+  return variants
+}
+
+export function parseStructureVoxels(value: unknown): StructureLayout {
+  const data = object(value)
+  const dimensions = point(data.dimensions) ?? [0, 0, 0]
+  // Keep original palette indices even if an individual entry is malformed.
+  const palette = Array.from(array(data.palette), ref => string(ref).trim() ? string(ref) : null)
+  const rawModels = data.models
+  const models = Array.isArray(rawModels) ? palette.map((_, index) => {
+    const model = rawModels[index]
+    return Array.isArray(model) ? model.map(parseStructureQuad).filter(quad => quad !== null) : null
+  }) : undefined
+  const facing = data.controllerFacing
+  const controllerFacing = facing === 'NORTH' || facing === 'SOUTH' || facing === 'EAST' || facing === 'WEST' ? facing : null
+  const channels = array(data.channels).flatMap(entry => {
+    const { name, min, max } = object(entry)
+    return typeof name === 'string' && name.trim() && whole(min) && whole(max) && max >= min ? [{ name, min, max }] : []
+  })
+  const maxTier = positive(data.maxTier) ? data.maxTier : 1
+  return { dimensions, ...parseLayout(data, dimensions, palette), palette, ...(models && { models }),
+    controllerFacing, maxTier, channels, variants: parseVariants(data.variants, palette) }
+}
+
+export function relativeToController(voxel: Point, controllerPos: Point | null, facing: StructureLayout['controllerFacing']) {
+  const [cx, cy, cz] = controllerPos ?? [0, 0, 0]
+  const dx = voxel[0] - cx, dy = voxel[1] - cy, dz = voxel[2] - cz
+  let right = dx, back = dz
+  // Directions are from the player's viewpoint in front of the controller.
+  switch (facing) {
+    case 'SOUTH': back = 0 - dz; break
+    case 'NORTH': right = 0 - dx; break
+    case 'EAST': right = 0 - dz; back = 0 - dx; break
+    case 'WEST': right = dz; back = dx; break
+  }
+  return { dx, dy, dz, right, up: dy, back }
 }
 
 export function structureQuads(layout: StructureLayout, paletteIndex: number): StructureQuad[] | null {
@@ -134,4 +196,13 @@ export function triangulateStructureQuad(q: StructureQuad['q']): { indices: type
 
 export function isLayerVisible(y: number, mode: LayerMode, layer: number) {
   return mode === 'all' || (mode === 'stack' ? y <= layer : y === layer)
+}
+
+export function countVisibleBlocks(voxels: Voxel[], palette: (string | null)[], mode: LayerMode, layer: number): Map<string, number> {
+  const counts = new Map<string, number>()
+  for (const { y, paletteIndex } of voxels) {
+    const item = palette[paletteIndex]
+    if (item && isLayerVisible(y, mode, layer)) counts.set(item, (counts.get(item) ?? 0) + 1)
+  }
+  return counts
 }

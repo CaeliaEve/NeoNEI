@@ -18,11 +18,13 @@ function ItemLinks({ items, remove }: { items: SavedItem[]; remove?: (item: Save
   ))}</ul>
 }
 
-export function SidebarLeft() {
+export function SidebarLeft({ drawerOpen, onDrawerClose }: { drawerOpen?: boolean; onDrawerClose?: () => void }) {
   const { bookmarks, recent, toggleBookmark, back, canBack, route } = useCatalog()
   const t = useText()
   return (
-    <aside className="nei-panel sidebar" aria-label={t('navigation')}>
+    <aside id="navigation-drawer" className="nei-panel sidebar" aria-label={t('navigation')}
+      data-drawer-open={drawerOpen || undefined} role={drawerOpen ? 'dialog' : undefined} aria-modal={drawerOpen || undefined}>
+      {drawerOpen && <button className="nei-button mini drawer-close" aria-label={t('close')} onClick={onDrawerClose}>×</button>}
       <nav aria-label={t('quickLinks')}>
         <h2>{t('neiOptions')}</h2>
         {quickLinks.map(([to, label, icon]) => {

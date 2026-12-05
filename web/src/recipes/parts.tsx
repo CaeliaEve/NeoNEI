@@ -39,7 +39,9 @@ export function InputSlots({ inputs, entities }: { inputs: RecipeInput[]; entiti
 export function OutputSlots({ recipe, entities }: RecipeProps) {
   const t = useText()
   const outputs = (recipe.outputs ?? []).filter(output => output.key).sort((a, b) => a.slot - b.slot)
-  return <div className="recipe-slots" aria-label={t('outputs')}>{outputs.length ? outputs.map(output => {
+  const scrollable = outputs.length > 12
+  return <div className={`recipe-slots${scrollable ? ' scrollable' : ''}`} role={scrollable ? 'region' : undefined}
+    tabIndex={scrollable ? 0 : undefined} aria-label={t('outputs')}>{outputs.length ? outputs.map(output => {
     const notes = [
       output.role && output.role !== 'result' ? t('role', { role: output.role }) : '',
       output.min !== output.max ? t('range', { range: `${formatAmount(output.min, output.kind)} – ${formatAmount(output.max, output.kind)}` }) : '',
@@ -69,19 +71,39 @@ const propertyLabels: Record<string, TextKey> = {
   type: 'process', circuit: 'circuit', cleanroom: 'cleanroom', burnTimeTicks: 'burnTime', baseByproductChance: 'baseByproductChance',
   altarPower: 'altarPower', familiar: 'familiar', ritual: 'ritual', jar: 'jar', jars: 'jars',
   secondaryOutputs: 'secondaryOutputs', eu: 'energy', mana: 'mana', research: 'research', catalyst: 'catalyst',
+  energyMj: 'energyMj', energyRf: 'energyRf', coil_heat: 'coilHeat', low_gravity: 'lowGravity', furnaceType: 'furnaceType',
+  worldCrafting: 'worldCrafting', machine: 'machine', itemsPerBag: 'itemsPerBag', rarity: 'rarity', maxWeight: 'maxWeight',
+  combineWithTrash: 'combineWithTrash', groupId: 'lootGroupId', groupName: 'lootGroup', trashGroup: 'trashGroup',
+  amperage: 'amperage', enabled: 'enabled', specialValue: 'specialValue',
+}
+const propertyUnits: Record<string, string> = { energyMj: 'MJ', energyRf: 'RF', coil_heat: 'K' }
+const namedValues: Record<string, Record<string, TextKey>> = {
+  furnaceType: { blast_furnace: 'blastFurnace', smoker: 'smoker' },
+  machine: { sampler: 'sampler', extractor: 'extractor', mutatron: 'mutatron', liquifier: 'liquifier',
+    mutagen_producer: 'mutagenProducer', transposer: 'transposer' },
+  rarity: { common: 'common', uncommon: 'uncommon', rare: 'rare', epic: 'epic', legendary: 'legendary' },
 }
 const numbers = new Intl.NumberFormat('en-US', { maximumFractionDigits: 3 })
 export const number = (value: number) => numbers.format(value)
 export const ticks = (value: number, t: Translate) => t('ticks', { ticks: number(value), seconds: number(value / 20) })
-const words = (value: string) => value.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replaceAll('_', ' ')
+const words = (value: string) => value.replace(/([A-Z])([A-Z][a-z])/g, '$1 $2').replace(/([a-z0-9])([A-Z])/g, '$1 $2').replaceAll('_', ' ')
+const title = (value: string) => words(value).replace(/\b[a-z]/g, letter => letter.toUpperCase())
 
 function propertyText(key: string, value: JsonValue, t: Translate): string {
+  if (typeof value === 'boolean' || (key === 'low_gravity' && (value === 0 || value === 1))) {
+    return t(value && (key === 'cleanroom' || key === 'low_gravity') ? 'required' : value ? 'yes' : 'no')
+  }
   if (typeof value === 'number') {
     if (key === 'burnTimeTicks') return ticks(value, t)
     if (key === 'baseByproductChance') return formatChance(value)
+    if (Object.hasOwn(propertyUnits, key)) return `${number(value)} ${propertyUnits[key]}`
     return number(value)
   }
-  if (typeof value === 'boolean') return t(key === 'cleanroom' && value ? 'required' : value ? 'yes' : 'no')
+  if (typeof value === 'string' && Object.hasOwn(namedValues, key)) {
+    const values = namedValues[key]
+    const id = value.toLowerCase()
+    return Object.hasOwn(values, id) ? t(values[id]) : title(value === value.toUpperCase() ? id : value)
+  }
   if (Array.isArray(value)) return value.map(entry => propertyText('', entry, t)).join(', ')
   if (value && typeof value === 'object') return Object.entries(value).map(([k, v]) => `${k}: ${propertyText('', v, t)}`).join(', ')
   return typeof value === 'string' && key === 'type' ? words(value) : (value ?? '')
@@ -89,11 +111,23 @@ function propertyText(key: string, value: JsonValue, t: Translate): string {
 
 export function PropertyList({ recipe, omit = [] }: { recipe: RecipeSummary; omit?: string[] }) {
   const t = useText()
-  const entries = Object.entries(properties(recipe)).filter(([key, value]) =>
-    key !== 'fake' && !omit.includes(key) && value !== null && value !== '' && !(Array.isArray(value) && !value.length))
-  if (!entries.length) return null
+  const data = properties(recipe)
+  const hidden = new Set(['fake', ...omit])
+  const entries = Object.entries(data)
+  if (recipe.adapter === 'lootbags') {
+    for (const key of ['drops', 'minItems', 'maxItems']) hidden.add(key)
+    const min = typeof data.minItems === 'number' ? data.minItems : null
+    const max = typeof data.maxItems === 'number' ? data.maxItems : null
+    const bound = min ?? max
+    if (bound !== null) entries.unshift(['itemsPerBag', min !== null && max !== null && min !== max
+      ? `${number(min)}–${number(max)}` : number(bound)])
+  }
+  if (recipe.adapter === 'vendingmachine') hidden.add('conditions')
+  const visible = entries.filter(([key, value]) =>
+    !hidden.has(key) && value !== null && value !== '' && !(Array.isArray(value) && !value.length))
+  if (!visible.length) return null
   return (
-    <dl className="recipe-properties">{entries.map(([key, value]) => (
+    <dl className="recipe-properties">{visible.map(([key, value]) => (
       <div key={key}><dt>{Object.hasOwn(propertyLabels, key) ? t(propertyLabels[key]) : words(key)}</dt>
         <dd>{key === 'color' && typeof value === 'string' && /^#[\da-f]{6}$/i.test(value) &&
           <span className="swatch" style={{ backgroundColor: value }} aria-hidden="true" />}
@@ -102,6 +136,23 @@ export function PropertyList({ recipe, omit = [] }: { recipe: RecipeSummary; omi
       </div>
     ))}</dl>
   )
+}
+
+export function VendingConditions({ recipe }: { recipe: RecipeSummary }) {
+  const t = useText()
+  const raw = properties(recipe).conditions
+  if (recipe.adapter !== 'vendingmachine' || !Array.isArray(raw)) return null
+  const conditions = raw.flatMap(condition => {
+    const name = typeof condition === 'string' ? condition
+      : condition && typeof condition === 'object' && !Array.isArray(condition) ? condition.class ?? condition.name : null
+    if (typeof name !== 'string') return []
+    const simple = name.trim().split(/[.$]/).at(-1)
+    if (!simple || !/^[\p{L}\p{N}_ -]+$/u.test(simple)) return []
+    return simple.toLowerCase() === 'bqcondition' ? [t('questCondition')] : [title(simple)]
+  })
+  return conditions.length ? <div className="machine-readout"><b>{t('conditions')}</b>
+    {conditions.map((name, index) => <span key={index} className="text-chip">{name}</span>)}
+  </div> : null
 }
 
 const aspectColors: Record<string, string> = {

@@ -1,5 +1,8 @@
 import type { ComponentProps, ReactNode } from 'react'
-import { adapters, voltageTiers, type CategorySummary, type ItemSummary, type Paging, type VoltageTier } from '../api/types'
+import {
+  adapters, recipeSpecials, voltageTiers, type CategorySummary, type ItemSummary, type Paging, type RecipeSpecial, type VoltageTier,
+} from '../api/types'
+import type { TextKey } from '../i18n'
 import { useCatalog, useText } from '../state'
 import { ItemSlot } from './ItemSlot'
 import { ItemSprite } from './ItemSprite'
@@ -66,32 +69,106 @@ export function CategoryLabel({ category, count = true }: { category: CategorySu
   </>
 }
 
-export function useRecipeFilters() {
-  const { query } = useCatalog()
-  const tier = query.get('voltageTier') as VoltageTier | null
-  const adapter = query.get('adapter') || ''
-  return { adapter: /\s/u.test(adapter) ? '' : adapter, voltageTier: tier && voltageTiers.includes(tier) ? tier : '' as const }
+type Tier = VoltageTier | ''
+type TierBound = 'minVoltageTier' | 'maxVoltageTier'
+const tierValue = (value: string | null): Tier => voltageTiers.find(tier => tier === value) ?? ''
+const recipeFilterKeys = ['adapter', 'voltageTier', 'minVoltageTier', 'maxVoltageTier', 'circuit', 'special', 'category'] as const
+const clearRecipePage = { category: null, page: null }
+export const resetRecipeFilters = {
+  ...Object.fromEntries(recipeFilterKeys.map(key => [key, null])),
+  page: null,
 }
 
+export function parseCircuit(value: string | null) {
+  if (!value || !/^\d+$/.test(value)) return undefined
+  const number = Number(value)
+  return number <= 255 ? number : undefined
+}
+
+function voltageRange(min: Tier, max: Tier, changed: TierBound = 'minVoltageTier') {
+  if (min && max && voltageTiers.indexOf(min) > voltageTiers.indexOf(max)) {
+    if (changed === 'minVoltageTier') max = min
+    else min = max
+  }
+  return { minVoltageTier: min, maxVoltageTier: max }
+}
+
+export function parseRecipeFilters(query: URLSearchParams) {
+  const adapter = query.get('adapter') ?? ''
+  const range = voltageRange(tierValue(query.get('minVoltageTier')), tierValue(query.get('maxVoltageTier')))
+  const special = query.get('special')
+  return {
+    adapter: /\s/u.test(adapter) ? '' : adapter,
+    voltageTier: range.minVoltageTier || range.maxVoltageTier ? '' as const : tierValue(query.get('voltageTier')),
+    ...range,
+    circuit: parseCircuit(query.get('circuit')),
+    special: recipeSpecials.find(value => value === special) ?? '' as const,
+  }
+}
+
+export function changeRecipeTier(filters: ReturnType<typeof parseRecipeFilters>, bound: TierBound, value: string) {
+  return {
+    ...voltageRange(
+      bound === 'minVoltageTier' ? tierValue(value) : filters.minVoltageTier || filters.voltageTier,
+      bound === 'maxVoltageTier' ? tierValue(value) : filters.maxVoltageTier || filters.voltageTier,
+      bound,
+    ),
+    voltageTier: null,
+    ...clearRecipePage,
+  }
+}
+
+export function useRecipeFilters() {
+  return parseRecipeFilters(useCatalog().query)
+}
+
+const specialLabels = {
+  cleanroom: 'cleanroom', low_gravity: 'lowGravityFilter', coil: 'heatingCoil', fusion: 'fusion',
+  real: 'realOnly', fake: 'displayOnly',
+} as const satisfies Record<RecipeSpecial, TextKey>
+
 export function RecipeFilters() {
-  const { updateQuery } = useCatalog()
+  const { query, updateQuery } = useCatalog()
   const t = useText()
-  const { adapter, voltageTier } = useRecipeFilters()
+  const filters = useRecipeFilters()
+  const { adapter, voltageTier, circuit, special } = filters
+  const active = recipeFilterKeys.some(key => !!query.get(key))
   return (
-    <div className="filter-row">
+    <div className="filter-row" role="group" aria-label={t('recipeFilters')}>
       <label>{t('adapter')}
-        <select value={adapter} onChange={event => updateQuery({ adapter: event.target.value, category: null, page: null })}>
+        <select value={adapter} onChange={event => updateQuery({ adapter: event.target.value, ...clearRecipePage })}>
           <option value="">{t('allAdapters')}</option>
           {adapters.map(id => <option key={id}>{id}</option>)}
           {adapter && !(adapters as readonly string[]).includes(adapter) && <option>{adapter}</option>}
         </select>
       </label>
-      <label>{t('voltage')}
-        <select value={voltageTier} onChange={event => updateQuery({ voltageTier: event.target.value, category: null, page: null })}>
-          <option value="">{t('allTiers')}</option>
-          {voltageTiers.map(tier => <option key={tier}>{tier}</option>)}
+      {(['minVoltageTier', 'maxVoltageTier'] as const).map(bound => (
+        <label key={bound}>{t(bound === 'minVoltageTier' ? 'minVoltage' : 'maxVoltage')}
+          <select value={filters[bound] || voltageTier}
+            onChange={event => updateQuery(changeRecipeTier(filters, bound, event.target.value))}>
+            <option value="">{t('allTiers')}</option>
+            {voltageTiers.map(tier => <option key={tier}>{tier}</option>)}
+          </select>
+        </label>
+      ))}
+      <label>{t('circuit')}
+        <input type="number" min={0} max={255} step={1} placeholder="0–24" value={circuit ?? ''}
+          onChange={event => {
+            const { value, validity } = event.currentTarget
+            const next = parseCircuit(value)
+            if (next !== undefined || (value === '' && !validity.badInput)) {
+              updateQuery({ circuit: next, ...clearRecipePage }, true)
+            }
+          }} />
+      </label>
+      <label>{t('recipeSpecial')}
+        <select value={special} onChange={event => updateQuery({ special: event.target.value, ...clearRecipePage })}>
+          <option value="">{t('all')}</option>
+          {(['cleanroom', 'low_gravity', 'coil', 'fusion', 'real', 'fake'] as const).map(value =>
+            <option key={value} value={value}>{t(specialLabels[value])}</option>)}
         </select>
       </label>
+      {active && <button className="nei-button mini" onClick={() => updateQuery(resetRecipeFilters)}>{t('resetFilters')}</button>}
     </div>
   )
 }

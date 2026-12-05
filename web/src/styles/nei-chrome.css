@@ -27,7 +27,7 @@
 .nei-button:disabled { opacity: .52; }
 .nei-button.mini { min-height: 22px; padding: 2px 6px; font-size: 11px; }
 
-input, select {
+input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), select {
   min-width: 0;
   min-height: 31px;
   padding: 4px 6px;
@@ -37,6 +37,14 @@ input, select {
   color: var(--ink);
   box-shadow: inset 1px 1px var(--bevel-lo), inset -1px -1px var(--bevel-hi);
 }
+input[type="checkbox"], input[type="radio"] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  flex: none;
+  vertical-align: middle;
+}
+input[type="range"] { min-width: 0; vertical-align: middle; }
 input[type="search"] { appearance: none; }
 input::placeholder { color: var(--muted); opacity: .9; }
 select:disabled { opacity: .72; }

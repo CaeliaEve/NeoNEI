@@ -1,21 +1,24 @@
-import { useEffect, useEffectEvent, useRef, useState } from 'react'
+import { useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState } from 'react'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import { atlasUrl } from '../api/client'
-import type { Entities } from '../api/types'
+import type { Entities, ItemSummary } from '../api/types'
 import { McText } from '../components/McText'
+import type { Translate } from '../i18n'
+import { itemPath } from '../routes'
 import { useCatalog, useText } from '../state'
 import {
-  isLayerVisible, resolveEntity, STRUCTURE_TILE_SIDE, structureAtlasUv, structureQuads, triangulateStructureQuad,
-  unpackStructureColor, type LayerMode, type StructureLayout, type StructureQuad, type Voxel,
+  isLayerVisible, relativeToController, resolveEntity, STRUCTURE_TILE_SIDE, structureAtlasUv, structureQuads, triangulateStructureQuad,
+  unpackStructureColor, type StructureLayout, type StructureQuad, type Voxel,
 } from './helpers'
 import type { PreviewProps } from './StructureView'
 
-type Display = { mode: LayerMode; layer: number; wireframe: boolean; selected: string | null }
-type Hover = { name: string; voxel: Voxel; left: number; top: number }
+type Display = PreviewProps['display'] & { wireframe: boolean }
+type Hover = { name: string; item?: ItemSummary; voxel: Voxel; left: number; top: number }
 type BlockMesh = THREE.InstancedMesh<THREE.BufferGeometry, THREE.MeshLambertMaterial>
+type MaterialFlags = Pick<THREE.Material, 'opacity' | 'transparent' | 'depthWrite' | 'alphaTest'>
 type Bucket = {
-  key: string; name: string; voxels: Voxel[]; shown: Voxel[]
+  key: string; name: string; item?: ItemSummary; voxels: Voxel[]; shown: Voxel[]
   meshes: BlockMesh[]
 }
 type Preview = { update: (display: Display) => void; reset: () => void; dispose: () => void }
@@ -84,7 +87,8 @@ function quadGeometry(quads: StructureQuad[]) {
 }
 
 function makePreview(host: HTMLDivElement, layout: StructureLayout, entities: Entities, catalogId: string,
-  onHover: (hover: Hover | null) => void, onSelect: (ref: string) => void, onFailure: () => void): Preview {
+  onHover: (hover: Hover | null) => void, onSelect: (ref: string) => void,
+  onOpen: (item: ItemSummary) => void, onFailure: () => void): Preview {
   const cleanups: (() => void)[] = []
   let disposed = false, frame = 0
   function dispose() {
@@ -98,14 +102,12 @@ function makePreview(host: HTMLDivElement, layout: StructureLayout, entities: En
     const surface = document.createElement('canvas')
     const context = surface.getContext('webgl2', { alpha: false, antialias: true })
     if (!context) throw new Error('WebGL2 unavailable')
+    const loseContext = context.getExtension('WEBGL_lose_context')
+    cleanups.push(() => { loseContext?.loseContext(); surface.remove() })
     const renderer = new THREE.WebGLRenderer({ canvas: surface, context, alpha: false, antialias: true })
     const canvas = renderer.domElement
     canvas.setAttribute('aria-hidden', 'true')
-    cleanups.push(() => {
-      renderer.dispose()
-      renderer.forceContextLoss()
-      canvas.remove()
-    })
+    cleanups.push(() => renderer.dispose())
     host.appendChild(canvas)
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))
     const scene = new THREE.Scene()
@@ -158,6 +160,7 @@ function makePreview(host: HTMLDivElement, layout: StructureLayout, entities: En
     cleanups.push(() => cube.dispose())
     const buckets: Bucket[] = []
     const byMesh = new Map<THREE.Object3D, Bucket>()
+    const baseline = new Map<BlockMesh, MaterialFlags>()
     const atlasImages = new Map<number, Promise<HTMLImageElement | null>>()
     const atlasTextures = new Map<number, Promise<THREE.Texture | null>>()
     const getAtlasImage = (index: number) => {
@@ -198,6 +201,8 @@ function makePreview(host: HTMLDivElement, layout: StructureLayout, entities: En
       cleanups.push(() => mesh.dispose())
       mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage)
       mesh.renderOrder = renderOrder
+      const { opacity, transparent, depthWrite, alphaTest } = material
+      baseline.set(mesh, { opacity, transparent, depthWrite, alphaTest })
       scene.add(mesh)
       bucket.meshes.push(mesh)
       byMesh.set(mesh, bucket)
@@ -212,7 +217,7 @@ function makePreview(host: HTMLDivElement, layout: StructureLayout, entities: En
     for (const [index, voxels] of byPalette) {
       const ref = layout.palette[index]!
       const item = resolveEntity(entities, ref)
-      const bucket: Bucket = { key: item?.id ?? ref, name: item?.name ?? ref, voxels, shown: [], meshes: [] }
+      const bucket: Bucket = { key: item?.id ?? ref, name: item?.name ?? ref, item, voxels, shown: [], meshes: [] }
       buckets.push(bucket)
       const quads = structureQuads(layout, index)
       if (quads) {
@@ -282,6 +287,8 @@ function makePreview(host: HTMLDivElement, layout: StructureLayout, entities: En
     const update = (display: Display) => {
       const sliced = !lastDisplay || lastDisplay.mode !== display.mode || lastDisplay.layer !== display.layer
       for (const bucket of buckets) {
+        const selected = bucket.key === display.selected
+        const dimmed = !!display.selected && display.focusDim && !selected
         if (sliced) {
           const shown = bucket.shown = bucket.voxels.filter(voxel => isLayerVisible(voxel.y, display.mode, display.layer))
           shown.forEach((voxel, i) => {
@@ -299,20 +306,28 @@ function makePreview(host: HTMLDivElement, layout: StructureLayout, entities: En
             }
           }
           const material = mesh.material
-          material.emissive.set(bucket.key === display.selected ? '#ebad40' : '#000000')
+          const original = baseline.get(mesh)!
+          const transparent = dimmed || original.transparent
+          if (material.transparent !== transparent) material.needsUpdate = true
+          material.opacity = dimmed ? 0.14 : original.opacity
+          material.transparent = transparent
+          material.depthWrite = !dimmed && original.depthWrite
+          // The cutout test also sees opacity; scale it so dim textures keep their cutout edges.
+          material.alphaTest = dimmed ? original.alphaTest * 0.14 : original.alphaTest
+          material.emissive.set(selected ? '#ebad40' : '#000000')
           material.emissiveIntensity = 0.65
           material.wireframe = display.wireframe
         }
       }
       lastDisplay = display
       if (controller && layout.controllerPos) controller.visible = isLayerVisible(layout.controllerPos[1], display.mode, display.layer)
-      onHover(null)
+      if (sliced) onHover(null)
       renderSoon()
     }
 
     const raycaster = new THREE.Raycaster()
     const pointer = new THREE.Vector2()
-    const pick = (event: PointerEvent) => {
+    const pick = (event: MouseEvent): Hover | null => {
       const bounds = canvas.getBoundingClientRect()
       if (!bounds.width || !bounds.height) return null
       const left = event.clientX - bounds.left, top = event.clientY - bounds.top
@@ -324,7 +339,7 @@ function makePreview(host: HTMLDivElement, layout: StructureLayout, entities: En
       if (!hit || hit.instanceId === undefined) return null
       const bucket = byMesh.get(hit.object)
       const voxel = bucket?.shown[hit.instanceId]
-      return bucket && voxel ? { name: bucket.name, voxel, left, top } : null
+      return bucket && voxel ? { name: bucket.name, item: bucket.item, voxel, left, top } : null
     }
     let pressed: { id: number; x: number; y: number; moved: boolean } | undefined
     const down = (event: PointerEvent) => {
@@ -340,7 +355,12 @@ function makePreview(host: HTMLDivElement, layout: StructureLayout, entities: En
       pressed = undefined
       const hit = clicked ? pick(event) : null
       const ref = hit && layout.palette[hit.voxel.paletteIndex]
+      onHover(hit)
       if (ref) onSelect(ref)
+    }
+    const open = (event: MouseEvent) => {
+      const item = pick(event)?.item
+      if (item && item.id !== item.key) onOpen(item)
     }
     const leave = () => onHover(null)
     const cancel = () => { pressed = undefined; leave() }
@@ -350,6 +370,7 @@ function makePreview(host: HTMLDivElement, layout: StructureLayout, entities: En
     canvas.addEventListener('pointerup', up)
     canvas.addEventListener('pointercancel', cancel)
     canvas.addEventListener('pointerleave', leave)
+    canvas.addEventListener('dblclick', open)
     canvas.addEventListener('webglcontextlost', lost)
     cleanups.push(() => {
       canvas.removeEventListener('pointerdown', down)
@@ -357,6 +378,7 @@ function makePreview(host: HTMLDivElement, layout: StructureLayout, entities: En
       canvas.removeEventListener('pointerup', up)
       canvas.removeEventListener('pointercancel', cancel)
       canvas.removeEventListener('pointerleave', leave)
+      canvas.removeEventListener('dblclick', open)
       canvas.removeEventListener('webglcontextlost', lost)
     })
     return { update, reset, dispose }
@@ -366,51 +388,78 @@ function makePreview(host: HTMLDivElement, layout: StructureLayout, entities: En
   }
 }
 
-export default function Structure3DViewer({ layout, entities, selected, onSelect, onFailure }: PreviewProps) {
-  const { catalogId } = useCatalog()
+function controllerOffset(voxel: Voxel, layout: StructureLayout, t: Translate) {
+  if (!layout.controllerPos) return null
+  const { dx, dy, dz, right, up, back } = relativeToController([voxel.x, voxel.y, voxel.z], layout.controllerPos, layout.controllerFacing)
+  const directions = dx === 0 && dy === 0 && dz === 0 ? t('controller') : layout.controllerFacing && [
+    right && t(right > 0 ? 'offsetRight' : 'offsetLeft', { count: Math.abs(right) }),
+    up && t(up > 0 ? 'offsetUp' : 'offsetDown', { count: Math.abs(up) }),
+    back && t(back > 0 ? 'offsetBack' : 'offsetFront', { count: Math.abs(back) }),
+  ].filter(Boolean).join(' · ')
+  return <><div>Δ({dx}, {dy}, {dz})</div>{directions && <div>{directions}</div>}</>
+}
+
+export default function Structure3DViewer({ layout, entities, display, tierControl, expanded, onMode, onLayer, onFocusDim,
+  onExpand, onSelect, onFailure }: PreviewProps) {
+  const { catalogId, lang, navigate, setHovered } = useCatalog()
+  const owner = useId()
   const t = useText()
   const host = useRef<HTMLDivElement>(null)
   const preview = useRef<Preview | null>(null)
-  const [mode, setMode] = useState<LayerMode>('all')
-  const [layer, setLayer] = useState(Math.max(0, layout.dimensions[1] - 1))
+  const { mode, layer, selected, focusDim } = display
   const [wireframe, setWireframe] = useState(false)
   const [hover, setHover] = useState<Hover | null>(null)
   const select = useEffectEvent(onSelect)
   const fail = useEffectEvent(onFailure)
+  const open = useEffectEvent((item: ItemSummary) => navigate(itemPath(item.id)))
   useEffect(() => {
     if (!host.current) return
+    const clear = () => setHovered(active => active?.owner === owner ? null : active)
+    const show = (hit: Hover | null) => {
+      setHover(hit)
+      const item = hit?.item
+      if (item && item.id !== item.key) {
+        setHovered(active => active?.owner === owner && active.item === item ? active : { owner, item })
+      } else clear()
+    }
     try {
-      const api = makePreview(host.current, layout, entities, catalogId, setHover, select, fail)
+      const api = makePreview(host.current, layout, entities, catalogId, show, select, open, fail)
       preview.current = api
-      return () => { preview.current = null; api.dispose() }
+      return () => { preview.current = null; clear(); api.dispose() }
     } catch { fail() }
-  }, [layout, entities, catalogId])
+  }, [layout, entities, catalogId, owner, setHovered])
   useEffect(() => {
-    try { preview.current?.update({ mode, layer, wireframe, selected }) } catch { fail() }
-  }, [layout, entities, catalogId, mode, layer, wireframe, selected])
+    try { preview.current?.update({ mode, layer, focusDim, wireframe, selected }) } catch { fail() }
+  }, [layout, entities, catalogId, mode, layer, focusDim, wireframe, selected])
 
   const tooltip = useRef<HTMLDivElement>(null)
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!hover || !tooltip.current || !host.current) return
     const { offsetWidth, offsetHeight } = tooltip.current
     tooltip.current.style.left = `${Math.max(4, Math.min(hover.left + 13, host.current.clientWidth - offsetWidth - 4))}px`
     tooltip.current.style.top = `${Math.max(4, Math.min(hover.top + 13, host.current.clientHeight - offsetHeight - 4))}px`
-  }, [hover])
+  }, [hover, expanded, lang])
   return <>
     <div className="structure-controls">
-      <label>{t('layers')} <select value={mode} onChange={event => setMode(event.target.value as LayerMode)}>
+      {tierControl}
+      <label>{t('layers')} <select value={mode} onChange={event => onMode(event.target.value as Display['mode'])}>
         <option value="all">{t('allLayers')}</option><option value="stack">{t('stackLayers')}</option>
         <option value="single">{t('singleLayer')}</option>
       </select></label>
       <label>{t('yLayer')} <input type="range" min={0} max={layout.dimensions[1] - 1} step={1} value={layer}
-        disabled={mode === 'all'} onChange={event => setLayer(Number(event.target.value))} /> <output>{layer}</output></label>
+        disabled={mode === 'all'} onChange={event => onLayer(Number(event.target.value))} /> <output>{layer}</output></label>
       <label><input type="checkbox" checked={wireframe} onChange={event => setWireframe(event.target.checked)} />{t('wireframe')}</label>
+      <label><input type="checkbox" checked={focusDim} onChange={event => onFocusDim(event.target.checked)} />{t('focusDim')}</label>
       <button type="button" className="nei-button mini" onClick={() => preview.current?.reset()}>{t('resetCamera')}</button>
+      <button type="button" className="nei-button mini" aria-expanded={expanded} onClick={onExpand}>
+        {t(expanded ? 'exitFullscreen' : 'fullscreen')}
+      </button>
     </div>
     <div className="structure-stage" role="region" aria-label={t('view3d')}>
       <div ref={host} className="structure-canvas" />
       {hover && <div ref={tooltip} className="structure-tooltip" role="tooltip">
         <strong><McText text={hover.name} /></strong><div>({hover.voxel.x}, {hover.voxel.y}, {hover.voxel.z})</div>
+        {controllerOffset(hover.voxel, layout, t)}
       </div>}
     </div>
     <p className="structure-hint">{t('orbitHint')}</p>

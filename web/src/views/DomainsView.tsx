@@ -2,8 +2,8 @@ import type { ComponentType } from 'react'
 import { api } from '../api/client'
 import { McText } from '../components/McText'
 import { Link, Pager, PanelTitle, QueryState } from '../components/Ui'
-import { GtCircuits, GtMaterials, GtOreVeins, GtUndergroundFluids } from '../domains/GtDomains'
-import { Crops, GeneticsMutations, GeneticsSpecies, MobDrops, TcAspects, TcResearch } from '../domains/MagicBioDomains'
+import { GtCircuits, GtMaterials, GtOreVeins, GtSmallOres, GtUndergroundFluids } from '../domains/GtDomains'
+import { Crops, GeneticsMutations, GeneticsSpecies, MobDrops, TcAspects, TcResearch, TConstructMaterials } from '../domains/MagicBioDomains'
 import { StructureView } from '../domains/StructureView'
 import { RefList, type DomainProps } from '../domains/parts'
 import { domainName, type domainKeys } from '../i18n'
@@ -11,8 +11,8 @@ import { domainPath, pageNumber } from '../routes'
 import { useCatalog, useDebounced, useResource, useText } from '../state'
 
 const views = {
-  gt_materials: GtMaterials, gt_circuits: GtCircuits, gt_oreveins: GtOreVeins, gt_underground_fluids: GtUndergroundFluids,
-  tc4_aspects: TcAspects, tc4_research: TcResearch, genetics_species: GeneticsSpecies, genetics_mutations: GeneticsMutations,
+  gt_materials: GtMaterials, gt_circuits: GtCircuits, gt_oreveins: GtOreVeins, gt_small_ores: GtSmallOres, gt_underground_fluids: GtUndergroundFluids,
+  tc4_aspects: TcAspects, tc4_research: TcResearch, tconstruct_materials: TConstructMaterials, genetics_species: GeneticsSpecies, genetics_mutations: GeneticsMutations,
   cropsnh_crops: Crops, mobs_drops: MobDrops, structures: StructureView,
 } satisfies Record<(typeof domainKeys)[number], ComponentType<DomainProps>>
 
@@ -75,7 +75,8 @@ export function DomainRecord({ domain, id }: { domain: string; id: string }) {
     <QueryState result={result}>{record && <>
       <div className="item-lore">{record.tooltip?.map((line, i) => <div key={i}><McText text={line} /></div>)}</div>
       {View && <View record={record} key={`${catalogId}:${domain}:${id}`} />}
-      {record.domain !== 'structures' && <RefList title="linkedItems" entities={record.entities} refs={record.linkedItems} />}
+      {record.domain !== 'structures' && record.domain !== 'tconstruct_materials' &&
+        <RefList title="linkedItems" entities={record.entities} refs={record.linkedItems} />}
     </>}</QueryState>
   </>
 }

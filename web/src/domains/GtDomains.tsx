@@ -86,6 +86,35 @@ export function GtOreVeins({ record }: DomainProps) {
   </>
 }
 
+export function GtSmallOres({ record }: DomainProps) {
+  const t = useText()
+  const data = object(record.data)
+  const dimensions = array(data.dimensions).map(object).filter(dimension => string(dimension.id))
+  const material = object(data.material)
+  const name = string(material.name)
+  const materialId = string(material.id)
+  const forms = (['ore', 'dust', 'gem'] as const).filter(form => string(material[form]))
+  return <>
+    <Facts entries={[
+      ['yRange', <YRange low={data.minY} high={data.maxY} />], ['amount', numeric(data.amount)], ['weight', numeric(data.weight)],
+      ['density', numeric(data.density)], ['biome', string(data.biome)], ['enabled', <Bool value={data.enabled} />],
+      ['generatesBigOre', <Bool value={data.generatesBigOre} />],
+    ]} />
+    {(materialId || name || forms.length > 0) && <DomainSection title="material">
+      {(materialId || name) && <div className="domain-links">
+        {materialId ? <DomainLink domain="gt_materials" id={materialId} fallback={name || undefined} /> : name}
+      </div>}
+      {forms.length > 0 && <ul className="domain-tiles">{forms.map(form => <li key={form} className="entry domain-form">
+        <small>{t(`${form}Form`)}</small><RefSlot entities={record.entities} value={material[form]} />
+      </li>)}</ul>}
+    </DomainSection>}
+    {dimensions.length > 0 && <DomainSection title="dimensions"><ul className="domain-tiles">{dimensions.map((dimension, index) =>
+      <li className="entry domain-form" key={index}><b>{string(dimension.id)}</b>
+        <YRange low={dimension.minY} high={dimension.maxY} />
+      </li>)}</ul></DomainSection>}
+  </>
+}
+
 export function GtUndergroundFluids({ record }: DomainProps) {
   const t = useText()
   const data = object(record.data)

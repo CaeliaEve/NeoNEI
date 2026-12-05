@@ -4,9 +4,11 @@ export type Direction = 'produce' | 'use'
 export type ItemSort = '' | 'nei' | 'relevance'
 export const voltageTiers = ['ULV', 'LV', 'MV', 'HV', 'EV', 'IV', 'LuV', 'ZPM', 'UV', 'UHV', 'UEV', 'UIV', 'UMV', 'UXV', 'MAX'] as const
 export type VoltageTier = (typeof voltageTiers)[number]
+export const recipeSpecials = ['cleanroom', 'low_gravity', 'coil', 'fusion', 'fake', 'real'] as const
+export type RecipeSpecial = (typeof recipeSpecials)[number]
 export const adapters = [
-  'gt5u', 'vanilla_crafting', 'tc4', 'forestry', 'enderio', 'botania', 'tconstruct',
-  'avaritia', 'bloodmagic', 'railcraft', 'buildcraft', 'ae2', 'witchery', 'generic_nei',
+  'gt5u', 'vanilla_crafting', 'tc4', 'forestry', 'tconstruct', 'enderio', 'botania', 'railcraft', 'bloodmagic',
+  'ae2', 'avaritia', 'witchery', 'buildcraft', 'gendustry', 'vendingmachine', 'lootbags', 'amunra', 'extrautils', 'generic_nei',
 ] as const
 
 export interface Health { status: 'ok'; catalogId: string }

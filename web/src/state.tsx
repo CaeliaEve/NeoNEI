@@ -29,6 +29,7 @@ export interface ActiveSlot {
   canOpen: boolean
   portal?: HTMLElement
 }
+type HoveredItem = { owner: string; item: ItemSummary }
 type Nav = ReturnType<typeof useNavigation>
 type AppState = Nav & {
   catalogId: string
@@ -41,6 +42,8 @@ type AppState = Nav & {
   currentItem: SavedItem | undefined
   slot: ActiveSlot | null
   setSlot: Dispatch<SetStateAction<ActiveSlot | null>>
+  hovered: HoveredItem | null
+  setHovered: Dispatch<SetStateAction<HoveredItem | null>>
   searchOpen: boolean
   setSearchOpen: (open: boolean) => void
 }
@@ -113,6 +116,7 @@ export function CatalogProvider({ catalogId, meta, children }: { catalogId: stri
   const [bookmarks, setBookmarks] = useState(() => readStorage<SavedItem[]>('bookmarks', []))
   const [recent, setRecent] = useState(() => readStorage<SavedItem[]>('recent', []))
   const [slot, setSlot] = useState<ActiveSlot | null>(null)
+  const [hovered, setHovered] = useState<HoveredItem | null>(null)
   const [searchOpen, setSearchOpen] = useState(false)
   const itemId = nav.route.name === 'item' ? nav.route.id : undefined
   const currentItem = recent.find(item => item.id === itemId)
@@ -137,8 +141,9 @@ export function CatalogProvider({ catalogId, meta, children }: { catalogId: stri
   const onKeyDown = useEffectEvent((event: KeyboardEvent) => {
     if (event.defaultPrevented || event.isComposing || event.repeat) return
     const target = event.target instanceof Element ? event.target : null
-    if (target?.closest('input, select, textarea, dialog, [contenteditable]:not([contenteditable="false"])')) return
     const key = event.key.toLowerCase()
+    const fromStructure = hovered && /^[ruap]$/.test(key) && target?.closest('.structure-controls')
+    if (!fromStructure && target?.closest('input, select, textarea, dialog, [contenteditable]:not([contenteditable="false"])')) return
     if ((event.ctrlKey || event.metaKey) && !event.altKey && key === 'k') {
       event.preventDefault()
       setSlot(null)
@@ -146,7 +151,7 @@ export function CatalogProvider({ catalogId, meta, children }: { catalogId: stri
       return
     }
     if (event.ctrlKey || event.metaKey || event.altKey || searchOpen) return
-    const item = slot ? (slot.canOpen ? slot.item : undefined) : currentItem ?? (itemId ? { id: itemId } : undefined)
+    const item = hovered?.item ?? (slot ? (slot.canOpen ? slot.item : undefined) : currentItem ?? (itemId ? { id: itemId } : undefined))
     switch (key) {
       case 'r':
       case 'u':
@@ -157,7 +162,6 @@ export function CatalogProvider({ catalogId, meta, children }: { catalogId: stri
         break
       case 'p': nav.navigate(withQuery('/plan', { target: item?.id })); break
       case 'backspace': nav.back(); break
-      case '/': document.getElementById('item-browser-query')?.focus(); break
       case 'escape': setSlot(null); break
       default: return
     }
@@ -168,13 +172,13 @@ export function CatalogProvider({ catalogId, meta, children }: { catalogId: stri
     window.addEventListener('keydown', listener)
     return () => window.removeEventListener('keydown', listener)
   }, [])
-  const clearSlot = useEffectEvent(() => setSlot(null))
+  const clearHover = useEffectEvent(() => { setSlot(null); setHovered(null) })
   const locationKey = location.pathname + location.search
-  useEffect(() => clearSlot(), [locationKey, catalogId])
+  useEffect(() => clearHover(), [locationKey, catalogId])
 
   return (
     <Catalog.Provider value={{
-      ...nav, catalogId, meta, lang, bookmarks, recent, toggleBookmark, visitItem, currentItem, slot, setSlot,
+      ...nav, catalogId, meta, lang, bookmarks, recent, toggleBookmark, visitItem, currentItem, slot, setSlot, hovered, setHovered,
       searchOpen, setSearchOpen,
     }}>
       <LocaleControl.Provider value={{ setLang, locales }}>{children}</LocaleControl.Provider>

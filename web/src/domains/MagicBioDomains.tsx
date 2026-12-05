@@ -31,6 +31,38 @@ export function TcResearch({ record }: DomainProps) {
   </>
 }
 
+export function TConstructMaterials({ record }: DomainProps) {
+  const data = object(record.data)
+  const toolSpeed = numeric(data.toolSpeed)
+  const ability = string(record.tooltip?.[0]) || string(data.ability)
+  const style = string(data.style)
+  const bow = object(data.bow), arrow = object(data.arrow)
+  const items = strings(data.items)
+  const formatted = (value: unknown) => {
+    const n = numeric(value)
+    return n === undefined ? undefined : number(n)
+  }
+  return <>
+    <DomainSection title="toolStats"><Facts entries={[
+      ['durability', formatted(data.durability)], ['toolSpeed', toolSpeed === undefined ? null : number(toolSpeed / 100)],
+      ['attack', formatted(data.attack)], ['harvestLevel', formatted(data.harvestLevel)],
+      ['handleDurability', formatted(data.handleDurability)], ['reinforced', formatted(data.reinforced)],
+      ['shoddy', formatted(data.shoddy)], ['style', style ? <McText text={style} /> : formatted(data.style)],
+      ['primaryColor', data.primaryColorHex ? <Color value={data.primaryColorHex} /> : null],
+      ['ability', ability ? <McText text={ability} /> : null],
+    ]} /></DomainSection>
+    <div className="material-stat-cards">
+      {Object.keys(bow).length > 0 && <DomainSection title="bow"><Facts entries={[
+        ['drawspeed', formatted(bow.drawspeed)], ['flightSpeedMax', formatted(bow.flightSpeedMax)], ['durability', formatted(bow.durability)],
+      ]} /></DomainSection>}
+      {Object.keys(arrow).length > 0 && <DomainSection title="arrow"><Facts entries={[
+        ['mass', formatted(arrow.mass)], ['breakChance', formatted(arrow.breakChance)], ['accuracy', formatted(arrow.accuracy)],
+      ]} /></DomainSection>}
+    </div>
+    <RefList title="items" entities={record.entities} refs={items.length ? items : record.linkedItems} />
+  </>
+}
+
 function DropTiles({ record, title, values, format }: DomainProps & {
   title: TextKey; values: unknown; format: (chance: number) => string
 }) {

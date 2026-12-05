@@ -1,6 +1,7 @@
-import { describe, expect, test } from 'vitest'
+import { describe, expect, test, vi } from 'vitest'
+import { api } from './api/client'
 import { adapters, type RecipeSummary } from './api/types'
-import { parseModQuery } from './components/ItemBrowser'
+import { parseBrowserQuery, parseModQuery, removeBrowserToken } from './components/ItemBrowser'
 import { atlasStyle, formatAmount, formatChance } from './components/ItemSprite'
 import { parseMcText } from './components/McText'
 import { recipeLayout } from './recipes/RecipeCard'
@@ -52,11 +53,62 @@ describe('@mod item queries', () => {
   const cases: [string, ReturnType<typeof parseModQuery>][] = [
     ['  @IC2\t  量子  ', { mod: 'IC2', q: '量子' }],
     ['@gregtech', { mod: 'gregtech', q: '' }],
-    ['ingot @gregtech', { q: 'ingot @gregtech' }],
-    ['@  ingot', { q: '@  ingot' }],
+    ['ingot @gregtech', { mod: 'gregtech', q: 'ingot' }],
+    ['@  ingot', { q: '@ ingot' }],
     ['  ', { q: '' }],
   ]
   test.each(cases)('parses %j', (input, result) => expect(parseModQuery(input)).toEqual(result))
+})
+
+describe('NEI browser query syntax', () => {
+  test('parses filters anywhere and preserves the order of positive words', () => {
+    expect(parseBrowserQuery('  steel -hot\t$FLUIDS #*steel* @GregTech molten -稀释 -42  ')).toEqual({
+      q: 'steel molten', mod: 'GregTech', ore: '*steel*', kind: 'fluid', exclude: ['hot', '稀释', '42'],
+    })
+    expect(parseBrowserQuery('#ingot* @IC2 -impure plate $item')).toMatchObject({
+      q: 'plate', mod: 'IC2', ore: 'ingot*', kind: 'item', exclude: ['impure'],
+    })
+    expect(parseBrowserQuery('$fluid #ingotSteel steel $ItEmS')).toMatchObject({
+      q: 'steel', ore: 'ingotSteel', kind: 'item',
+    })
+  })
+
+  test('uses the first mod and ore and keeps standalone markers and hyphenated words', () => {
+    expect(parseBrowserQuery('anti-matter @IC2 t-shirt #ingotSteel @other #dust $other - @ # --dense -?')).toEqual({
+      q: 'anti-matter t-shirt @other #dust $other - @ # --dense -?', mod: 'IC2', ore: 'ingotSteel', kind: undefined, exclude: [],
+    })
+  })
+
+  test('deduplicates exclusions case-insensitively and never forwards excess as positive terms', () => {
+    expect(parseBrowserQuery('-Hot -hot -2 -灰 -four -five -six -seven -eight -nine -ten anti-matter')).toMatchObject({
+      q: 'anti-matter', exclude: ['Hot', '2', '灰', 'four', 'five', 'six', 'seven', 'eight'],
+    })
+  })
+
+  test('removes a whole chip token, including duplicate exclusions, without affecting other filters', () => {
+    const input = '  -Hot \t @IC2   anti-matter #ingot* -hot -hotter #dust '
+    const afterExclude = removeBrowserToken(input, '-Hot')
+    expect(afterExclude).toBe('@IC2 anti-matter #ingot* -hotter #dust')
+    expect(removeBrowserToken(afterExclude, '#ingot*')).toBe('@IC2 anti-matter -hotter #dust')
+    expect(removeBrowserToken('#ingot* #ingot* -cold', '#ingot*')).toBe('#ingot* -cold')
+    expect(removeBrowserToken(' -hot ', '-hot')).toBe('')
+  })
+
+  test('serializes exclusions as repeatable, encoded parameters and omits empty values', async () => {
+    const fetcher = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('{}'))
+    try {
+      await api.items({ q: 'anti-matter', exclude: ['hot', '', '稀释&盐'], ore: '#literal*', page: 1, mod: '' })
+      await api.items({ q: '', exclude: [], page: 1 })
+      const requests = fetcher.mock.calls.map(([path]) => new URL(String(path), 'http://neonei.test'))
+      expect(requests[0].pathname).toBe('/api/v1/items')
+      expect([...requests[0].searchParams]).toEqual([
+        ['q', 'anti-matter'], ['exclude', 'hot'], ['exclude', '稀释&盐'], ['ore', '#literal*'], ['page', '1'],
+      ])
+      expect(requests[1].search).toBe('?page=1')
+    } finally {
+      fetcher.mockRestore()
+    }
+  })
 })
 
 describe('History API paths', () => {
@@ -101,6 +153,8 @@ describe('recipe layout dispatch', () => {
     expect(layout('tc4', { properties: { type: 'crucible' } })).toBe('machine')
   })
   test('supports the remaining adapters as machines, including a Forestry machine with a grid', () => {
+    expect(new Set(adapters).size).toBe(19)
+    expect(adapters).toEqual(expect.arrayContaining(['gendustry', 'vendingmachine', 'lootbags', 'amunra', 'extrautils']))
     for (const adapter of adapters.filter(id => !['avaritia', 'vanilla_crafting', 'tc4', 'botania'].includes(id))) {
       expect(layout(adapter, adapter === 'forestry' ? { grid } : {}), adapter).toBe('machine')
     }

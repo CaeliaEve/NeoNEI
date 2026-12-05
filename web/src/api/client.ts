@@ -1,16 +1,21 @@
 import type {
   CategoryRecipesPage, CategorySummary, Direction, DomainCount, DomainDetail, DomainPage,
   GroupPage, GroupSummary, Health, ItemDetail, ItemPage, ItemRecipesPage, ItemSort, Kind,
-  Meta, OrePage, PlanRequest, PlanResult, RecipeDetail, SearchResult, VoltageTier,
+  Meta, OrePage, PlanRequest, PlanResult, RecipeDetail, RecipeSpecial, SearchResult, VoltageTier,
 } from './types'
 
 const base = (import.meta.env.VITE_API_BASE ?? '').replace(/\/+$/, '')
 const segment = encodeURIComponent
 type PageQuery = { page?: number; limit?: number }
 type LocalizedPage = PageQuery & { lang?: string }
-type ItemQuery = LocalizedPage & { q?: string; kind?: Kind | 'all'; mod?: string; ore?: string; group?: string; sort?: ItemSort }
-type RecipeQuery = LocalizedPage & { adapter?: string; voltageTier?: VoltageTier | '' }
-type Query = Record<string, string | number | undefined>
+type ItemQuery = LocalizedPage & {
+  q?: string; exclude?: readonly string[]; kind?: Kind | 'all'; mod?: string; ore?: string; group?: string; sort?: ItemSort
+}
+type RecipeQuery = LocalizedPage & {
+  adapter?: string; voltageTier?: VoltageTier | ''; minVoltageTier?: VoltageTier | ''; maxVoltageTier?: VoltageTier | ''
+  circuit?: number; special?: RecipeSpecial | ''
+}
+type Query = Record<string, string | number | readonly string[] | undefined>
 
 export class ApiError extends Error {
   constructor(public readonly status: number, public readonly code: string, message: string) {
@@ -22,7 +27,11 @@ export class ApiError extends Error {
 function queryString(query?: Query) {
   const params = new URLSearchParams()
   for (const [key, value] of Object.entries(query ?? {})) {
-    if (value !== undefined && value !== '') params.set(key, String(value))
+    if (Array.isArray(value)) {
+      for (const entry of value) if (entry !== '') params.append(key, entry)
+    } else if (value !== undefined && value !== '') {
+      params.set(key, String(value))
+    }
   }
   const encoded = params.toString()
   return encoded ? `?${encoded}` : ''

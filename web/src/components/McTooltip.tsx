@@ -5,7 +5,8 @@ import { useCatalog, useDebounced, useResource, useText } from '../state'
 import { McText } from './McText'
 
 export function McTooltip() {
-  const { slot, lang, catalogId, searchOpen } = useCatalog()
+  const { slot: activeSlot, hovered, lang, catalogId, searchOpen } = useCatalog()
+  const slot = hovered ? null : activeSlot
   const t = useText()
   const id = slot?.canOpen && slot.lines === undefined ? slot.item.id : null
   const delayed = useDebounced(id, 160)

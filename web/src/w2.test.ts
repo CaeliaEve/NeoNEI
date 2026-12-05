@@ -1,15 +1,172 @@
-import { describe, expect, test } from 'vitest'
-import type { ItemSummary, RecipeSummary } from './api/types'
+import { createElement, type ReactNode } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { afterEach, describe, expect, test, vi } from 'vitest'
+import App, { updateWorkbenchDrawer } from './App'
+import { api } from './api/client'
+import { adapters, recipeSpecials, voltageTiers, type DomainDetail, type ItemSummary, type RecipeSummary } from './api/types'
+import { ItemBrowser } from './components/ItemBrowser'
+import { changeRecipeTier, parseRecipeFilters, RecipeFilters, resetRecipeFilters } from './components/Ui'
+import { GtSmallOres } from './domains/GtDomains'
+import { TConstructMaterials } from './domains/MagicBioDomains'
 import {
-  isLayerVisible, parseStructureVoxels, resolveEntity, structureAtlasUv, structureQuads, triangulateStructureQuad,
-  unpackStructureColor, type StructureQuad,
+  countVisibleBlocks, isLayerVisible, parseStructureVoxels, relativeToController, resolveEntity, structureAtlasUv, structureQuads,
+  triangulateStructureQuad, unpackStructureColor, type StructureQuad,
 } from './domains/helpers'
 import { domainKeys, domainName, t } from './i18n'
+import { RecipeCard, recipeDomainLink } from './recipes/RecipeCard'
+import { PropertyList } from './recipes/parts'
+import { withQuery } from './routes'
+import { CatalogProvider } from './state'
 import { defaultPlanOptions, emptyPlanChoices, fitsVoltage, hasPositiveYield, makePlanRequest, setRecipeOverride, toggleBaseItem } from './views/planner'
 
 const summary = (id: string, key: string, name: string, kind: ItemSummary['kind'] = 'item'): ItemSummary => ({
   id, key, name, plainName: name, kind, registry: key, modId: 'fixture', locale: 'zh_CN',
   iconAtlas: 0, iconX: 64, iconY: 128, groupKey: null,
+})
+
+afterEach(() => vi.unstubAllGlobals())
+
+function renderWorkbench(children: ReactNode, lang = 'en_US', path = '/') {
+  const url = new URL(path, 'http://neonei.test')
+  url.searchParams.set('lang', lang)
+  vi.stubGlobal('location', url)
+  vi.stubGlobal('history', { state: null })
+  const meta = {
+    catalogId: 'test', defaultLocale: 'en_US', locales: ['en_US', 'zh_CN'],
+    mods: [{ modId: 'GregTech', items: 1, fluids: 1 }], diagnosticCount: 0,
+    environment: { mcVersion: '', javaVersion: '', modCount: 0, worldName: '', modsFingerprint: '' },
+    counts: { items: 0, fluids: 0, oreGroups: 0, groups: 0, categories: 0, recipes: 0, domains: 0, locales: 0, icons: 0, diagnostics: 0 },
+  }
+  return renderToStaticMarkup(createElement(CatalogProvider, { catalogId: 'test', meta, children }))
+}
+
+describe('advanced item browser controls', () => {
+  test('shows removable ore and exclude chips and locks inline mod and kind overrides', () => {
+    const view = renderWorkbench(createElement(ItemBrowser), 'en_US',
+      withQuery('/', { bq: 'anti-matter @gregtech #ingot* -hot $fluid', mod: 'IC2', kind: 'item' }))
+    expect(view).toMatch(/<select aria-label="Mod" disabled="">.*<option value="GregTech" selected="">GregTech<\/option>/)
+    expect(view).toMatch(/<select aria-label="Item kind" disabled="">.*<option value="fluid" selected="">Fluids<\/option>/)
+    expect(view).toContain('aria-label="Remove filter #ingot*"')
+    expect(view).toContain('aria-label="Remove filter -hot"')
+    expect(view).toContain('@mod · #ore* · -exclude · $fluid')
+    const unknown = renderWorkbench(createElement(ItemBrowser), 'en_US', withQuery('/', { bq: '@unlisted' }))
+    expect(unknown).toContain('<option value="unlisted" selected="">unlisted</option>')
+  })
+})
+
+describe('recipe filter URLs', () => {
+  const filters = (query: string) => parseRecipeFilters(new URLSearchParams(query))
+
+  test('preserves legacy exact tiers and prefers explicit modern bounds', () => {
+    expect(filters('voltageTier=HV&minVoltageTier=&maxVoltageTier=')).toMatchObject({
+      voltageTier: 'HV', minVoltageTier: '', maxVoltageTier: '',
+    })
+    expect(filters('voltageTier=HV&maxVoltageTier=LuV')).toMatchObject({
+      voltageTier: '', minVoltageTier: '', maxVoltageTier: 'LuV',
+    })
+    expect(filters('minVoltageTier=LuV&maxVoltageTier=IV')).toMatchObject({ minVoltageTier: 'LuV', maxVoltageTier: 'LuV' })
+    expect(filters('voltageTier=hv&minVoltageTier=nope&maxVoltageTier=LUV')).toMatchObject({
+      voltageTier: '', minVoltageTier: '', maxVoltageTier: '',
+    })
+  })
+
+  test('editing either tier clamps to the edited tier and clears the legacy key, category, and page', () => {
+    const original = '/item/i_steel?direction=use&minVoltageTier=MV&maxVoltageTier=HV&voltageTier=EV&category=mixer&page=3'
+    const range = parseRecipeFilters(new URL(original, 'http://neonei.test').searchParams)
+    expect(withQuery(original, changeRecipeTier(range, 'minVoltageTier', 'LuV')))
+      .toBe('/item/i_steel?direction=use&minVoltageTier=LuV&maxVoltageTier=LuV')
+    expect(withQuery(original, changeRecipeTier(range, 'maxVoltageTier', 'LV')))
+      .toBe('/item/i_steel?direction=use&minVoltageTier=LV&maxVoltageTier=LV')
+    expect(withQuery('/category/mixer?voltageTier=HV', changeRecipeTier(filters('voltageTier=HV'), 'minVoltageTier', '')))
+      .toBe('/category/mixer?maxVoltageTier=HV')
+  })
+
+  test.each(['0', '7', '024', '255'])('accepts integer circuit %s', circuit => {
+    expect(filters(`circuit=${circuit}`).circuit).toBe(Number(circuit))
+  })
+
+  test.each(['', '256', '-1', '2.5', '1e2', '7x', ' 8', '0x10'])('ignores invalid circuit %j', circuit => {
+    expect(filters(`circuit=${encodeURIComponent(circuit)}`).circuit).toBeUndefined()
+  })
+
+  test('accepts every special value and ignores unknown special values or malformed adapters', () => {
+    for (const special of recipeSpecials) expect(filters(`special=${special}`).special).toBe(special)
+    for (const adapter of adapters) expect(filters(`adapter=${adapter}`).adapter).toBe(adapter)
+    expect(filters('special=unknown&adapter=not+an+id')).toMatchObject({ special: '', adapter: '' })
+  })
+
+  test('resets all recipe filters and pagination while keeping direction and item browser state', () => {
+    const path = withQuery('/item/i_steel', {
+      adapter: 'gt5u', voltageTier: 'HV', minVoltageTier: 'LV', maxVoltageTier: 'EV', circuit: 0, special: 'real',
+      category: 'mixer', page: 3, direction: 'use', bq: '#ingot*', lang: 'zh_CN',
+    })
+    expect(withQuery(path, resetRecipeFilters)).toBe(withQuery('/item/i_steel', { direction: 'use', bq: '#ingot*', lang: 'zh_CN' }))
+  })
+
+  test('renders localized controls, the legacy tier in both selects, and reset only for filters', () => {
+    const en = renderWorkbench(createElement(RecipeFilters), 'en_US', '/item/i_steel?voltageTier=HV&circuit=0&special=coil')
+    for (const adapter of adapters) expect(en).toContain(`<option>${adapter}</option>`)
+    for (const tier of voltageTiers.filter(tier => tier !== 'HV')) expect(en).toContain(`<option>${tier}</option>`)
+    expect(en.match(/<option selected="">HV<\/option>/g)).toHaveLength(2)
+    expect(en).toContain('type="number" min="0" max="255" step="1" placeholder="0–24" value="0"')
+    expect(en).toContain('<option value="coil" selected="">Heating Coil</option>')
+    for (const label of ['Cleanroom', 'Low Gravity', 'Fusion', 'Real Only', 'Display Only', 'Reset']) expect(en).toContain(label)
+    const zh = renderWorkbench(createElement(RecipeFilters), 'zh_CN', '/item/i_steel?category=mixer')
+    for (const label of ['最低电压', '最高电压', '洁净室', '低重力', '线圈温度', '聚变', '仅真实', '展示', '清空筛选']) {
+      expect(zh).toContain(label)
+    }
+    expect(renderWorkbench(createElement(RecipeFilters), 'en_US', '/category/mixer?page=3')).not.toContain('Reset')
+  })
+
+  test('sends the validated filters to both recipe endpoints, including circuit zero', async () => {
+    const fetcher = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('{}'))
+    try {
+      const active = filters('adapter=gt5u&minVoltageTier=LV&maxVoltageTier=HV&circuit=0&special=real')
+      await api.itemRecipes('i_steel', { ...active, direction: 'use', category: 'mixer' })
+      await api.categoryRecipes('mixer', active)
+      await api.itemRecipes('i_steel', filters('voltageTier=HV&circuit=999&special=unknown'))
+      const [item, category, legacy] = fetcher.mock.calls.map(([path]) => new URL(String(path), 'http://neonei.test'))
+      const common = { adapter: 'gt5u', minVoltageTier: 'LV', maxVoltageTier: 'HV', circuit: '0', special: 'real' }
+      expect(item.pathname).toBe('/api/v1/items/i_steel/recipes')
+      expect(Object.fromEntries(item.searchParams)).toEqual({ ...common, direction: 'use', category: 'mixer' })
+      expect(category.pathname).toBe('/api/v1/categories/mixer/recipes')
+      expect(Object.fromEntries(category.searchParams)).toEqual(common)
+      expect(Object.fromEntries(legacy.searchParams)).toEqual({ voltageTier: 'HV' })
+    } finally {
+      fetcher.mockRestore()
+    }
+  })
+})
+
+describe('narrow workbench drawers', () => {
+  const home = { path: '/', narrow: true }
+
+  test('toggles either drawer, keeps only one open, and closes at desktop widths', () => {
+    const nav = updateWorkbenchDrawer(null, { ...home, toggle: 'navigation-drawer' })
+    expect(nav?.id).toBe('navigation-drawer')
+    expect(updateWorkbenchDrawer(nav, { ...home, toggle: 'navigation-drawer' })).toBeNull()
+    const items = updateWorkbenchDrawer(nav, { ...home, toggle: 'items-drawer', focusSearch: true })
+    expect(items).toMatchObject({ id: 'items-drawer', focusSearch: true })
+    expect(updateWorkbenchDrawer(items, { ...home, narrow: false })).toBeNull()
+    expect(updateWorkbenchDrawer(null, { ...home, narrow: false, toggle: 'items-drawer' })).toBeNull()
+  })
+
+  test('keeps the drawer open on the current view and closes when navigating to an item or sidebar route', () => {
+    const items = updateWorkbenchDrawer(null, { ...home, toggle: 'items-drawer' })
+    expect(updateWorkbenchDrawer(items, home)).toBe(items)
+    expect(updateWorkbenchDrawer(items, { ...home, path: '/item/i_steel?produce' })).toBeNull()
+    const nav = updateWorkbenchDrawer(null, { ...home, toggle: 'navigation-drawer' })
+    expect(updateWorkbenchDrawer(nav, { ...home, path: '/plan' })).toBeNull()
+  })
+
+  test('connects topbar controls to the existing navigation and item browser panels', () => {
+    const view = renderWorkbench(createElement(App))
+    expect(view).toContain('aria-controls="navigation-drawer" aria-expanded="false">☰ Menu</button>')
+    expect(view).toContain('aria-controls="items-drawer" aria-expanded="false">▦ Items</button>')
+    expect(view).toContain('id="navigation-drawer" class="nei-panel sidebar"')
+    expect(view).toContain('id="items-drawer" class="nei-panel item-browser"')
+    expect(view).not.toContain('drawer-backdrop')
+  })
 })
 
 describe('domain entities', () => {
@@ -47,14 +204,72 @@ describe('multiblock layout', () => {
     0, 1, 1, 0, 1,
   ]
 
-  test('decodes the exporter layout in x, y, z, palette order', () => {
+  test('decodes the legacy layout in x, y, z, palette order and defaults absent builder fields', () => {
     expect(parseStructureVoxels(fixture)).toEqual({
       dimensions: [5, 3, 6], controllerPos: [2, 2, 3], palette: fixture.palette, voxelsTruncated: false,
+      controllerFacing: null, maxTier: 1, channels: [], variants: [],
       voxels: [
         { x: 1, y: 0, z: 2, paletteIndex: 0 }, { x: 4, y: 1, z: 2, paletteIndex: 1 },
         { x: 3, y: 1, z: 4, paletteIndex: 0 }, { x: 2, y: 2, z: 3, paletteIndex: 2 },
       ],
     })
+  })
+
+  const variants = [
+    { tier: 1, dimensions: [5, 3, 6], totalBlocks: 4, controllerPos: [2, 2, 3], voxels: fixture.voxels,
+      blockCounts: [{ item: fixture.palette[0], count: 2 }, { item: fixture.palette[1], count: 1 }] },
+    { tier: 4, dimensions: [2, 1, 1], totalBlocks: 2, voxels: [0, 0, 0, 2, 1, 0, 0, 1],
+      blockCounts: [{ item: fixture.palette[1], count: 1 }, { item: fixture.palette[2], count: 1 }] },
+  ]
+
+  test('keeps tier-specific layout and BOM data indexed into shared palette and models', () => {
+    const channels = [{ name: 'coil', min: 1, max: 14 }, { name: 'glass', min: 1, max: 61 }]
+    const models = [null, [{ p: 0, q }], null]
+    const result = parseStructureVoxels({ ...fixture, variants, channels, maxTier: 14, controllerFacing: 'SOUTH', models })
+    expect(result).toMatchObject({ controllerFacing: 'SOUTH', maxTier: 14, channels, models, palette: fixture.palette })
+    expect(result.variants).toEqual([
+      { ...variants[0], voxels: result.voxels },
+      { ...variants[1], controllerPos: null, voxels: [
+        { x: 0, y: 0, z: 0, paletteIndex: 2 }, { x: 1, y: 0, z: 0, paletteIndex: 1 },
+      ] },
+    ])
+    expect(result.palette[result.variants[1].voxels[1].paletteIndex]).toBe(fixture.palette[1])
+    expect(structureQuads(result, result.variants[1].voxels[1].paletteIndex)).toEqual(models[1])
+  })
+
+  test('falls back to the base layout when any tier is invalid and ignores malformed metadata', () => {
+    const base = parseStructureVoxels(fixture)
+    const broken = [null, {}, [variants[0], { ...variants[1], tier: 1 }],
+      [variants[0], { ...variants[1], voxels: [2, 0, 0, 1] }], [{ ...variants[0], voxels: [0, 0, 0] }],
+      [{ ...variants[0], blockCounts: [{ item: 'bad', count: -1 }] }]]
+    for (const value of broken) expect(parseStructureVoxels({ ...fixture, variants: value })).toEqual(base)
+    expect(parseStructureVoxels({ ...fixture, controllerFacing: 'UP', maxTier: 0, channels: [
+      { name: 'coil', min: 5, max: 2 }, { name: '', min: 1, max: 2 }, { name: 'glass', min: 0, max: 61 },
+    ] })).toMatchObject({ controllerFacing: null, maxTier: 1, channels: [{ name: 'glass', min: 0, max: 61 }] })
+  })
+
+  test.each([
+    ['SOUTH', 3, -5], ['NORTH', -3, 5], ['EAST', -5, -3], ['WEST', 5, 3],
+  ] as const)('calculates player-relative offsets for %s', (facing, right, back) => {
+    expect(relativeToController([5, 1, 8], [2, 3, 3], facing)).toEqual({ dx: 3, dy: -2, dz: 5, right, up: -2, back })
+    expect(relativeToController([2, 3, 3], [2, 3, 3], facing)).toEqual({ dx: 0, dy: 0, dz: 0, right: 0, up: 0, back: 0 })
+  })
+
+  test('preserves raw offsets without a facing and uses the origin without a controller', () => {
+    expect(relativeToController([1, 2, 3], [2, 1, 1], null)).toEqual({ dx: -1, dy: 1, dz: 2, right: -1, up: 1, back: 2 })
+    expect(relativeToController([1, 2, 3], null, 'NORTH')).toEqual({ dx: 1, dy: 2, dz: 3, right: -1, up: 2, back: 3 })
+  })
+
+  test('counts visible item refs across all modes, combining duplicate palette refs and skipping absent ones', () => {
+    const { voxels, palette } = parseStructureVoxels(fixture)
+    palette.push(palette[0], null)
+    voxels.push({ x: 2, y: 1, z: 5, paletteIndex: 3 }, { x: 3, y: 1, z: 5, paletteIndex: 4 },
+      { x: 4, y: 1, z: 5, paletteIndex: 99 })
+    const [casing, hatch, controller] = fixture.palette
+    expect(countVisibleBlocks(voxels, palette, 'all', 0)).toEqual(new Map([[casing, 3], [hatch, 1], [controller, 1]]))
+    expect(countVisibleBlocks(voxels, palette, 'stack', 1)).toEqual(new Map([[casing, 3], [hatch, 1]]))
+    expect(countVisibleBlocks(voxels, palette, 'single', 1)).toEqual(new Map([[casing, 2], [hatch, 1]]))
+    expect(countVisibleBlocks(voxels, palette, 'single', 3).size).toBe(0)
   })
 
   test('slices all layers, zero through Y inclusive, and only Y', () => {
@@ -146,6 +361,131 @@ describe('multiblock layout', () => {
   })
 })
 
+describe('small ores and Tinkers materials', () => {
+  const ore = summary('i_ore', 'fixture:ore@0', 'Tin Ore')
+  const dust = summary('i_dust', 'fixture:dust@0', 'Tin Dust')
+  const gem = summary('i_gem', 'fixture:gem@0', 'Tin Gem')
+  const entities = { i_ore: ore, i_dust: dust, i_gem: gem }
+  const record = (domain: string, data: DomainDetail['data']): DomainDetail => ({
+    domain, id: 'Tin', name: 'Tin', plainName: 'Tin', locale: 'en_US', tooltip: null, searchText: '', data, linkedItems: [], entities,
+  })
+
+  test('renders small ore generation facts, per-dimension heights, and item and material links', () => {
+    const view = renderWorkbench(createElement(GtSmallOres, { record: record('gt_small_ores', {
+      minY: 5, maxY: 55, amount: 6, density: 2, weight: 145, biome: 'Forest', enabled: true, generatesBigOre: false,
+      dimensions: [{ id: 'Overworld', minY: 10, maxY: 40 }, { id: 'Moon', minY: 20, maxY: 60 }],
+      material: { id: 'Tin', name: 'Tin', ore: ore.key, dust: dust.key, gem: gem.key },
+    }) }), 'zh_CN')
+    for (const text of ['5 – 55', '10 – 40', '20 – 60', 'Overworld', 'Moon', 'Forest', '已启用', '生成大型矿石', 'Tin Dust', 'Tin Gem']) {
+      expect(view).toContain(text)
+    }
+    expect(view).toMatch(/<dt>生成大型矿石<\/dt><dd>否<\/dd>/)
+    expect(view).toContain('href="/domains/gt_materials/Tin?lang=zh_CN"')
+    expect(view).toContain('href="/item/i_ore?direction=produce&amp;lang=zh_CN"')
+  })
+
+  test('renders scaled mining speed, a color swatch, the trait, projectile stats, and material items', () => {
+    const view = renderWorkbench(createElement(TConstructMaterials, { record: record('tconstruct_materials', {
+      name: 'tin', localizedName: 'Tin', durability: 750, toolSpeed: 735, attack: 3, harvestLevel: 2,
+      handleDurability: 1.35, reinforced: 0, shoddy: -0.25, style: '§7', primaryColor: 110000,
+      primaryColorHex: '#01AFB0', ability: '§aReinforced I', items: [dust.key],
+      bow: { drawspeed: 15, flightSpeedMax: 2.5, durability: 420 },
+      arrow: { mass: 0.85, breakChance: 0.1, accuracy: 0.9 },
+    }) }))
+    expect(view).toMatch(/<dt>Mining speed<\/dt><dd>7\.35<\/dd>/)
+    expect(view).toMatch(/<dt>Reinforced<\/dt><dd>0<\/dd>/)
+    expect(view).toContain('background-color:#01AFB0')
+    expect(view).toContain('Reinforced I')
+    expect(view).toContain('Bow Stats')
+    expect(view).toMatch(/<dt>Draw speed<\/dt><dd>15<\/dd>/)
+    expect(view).toContain('Arrow Stats')
+    expect(view).toMatch(/<dt>Accuracy<\/dt><dd>0\.9<\/dd>/)
+    expect(view).toContain('href="/item/i_dust?direction=produce&amp;lang=en_US"')
+  })
+
+  test('omits optional projectile cards when the material has no bow or arrow stats', () => {
+    const view = renderWorkbench(createElement(TConstructMaterials, { record: record('tconstruct_materials', { durability: 24 }) }), 'zh_CN')
+    expect(view).toContain('工具属性')
+    expect(view).not.toMatch(/弓属性|箭属性/)
+  })
+})
+
+describe('adapter readouts and domain links', () => {
+  const recipe = (fields: Partial<RecipeSummary>): RecipeSummary => ({
+    id: 'r_test', category: 'fixture', order: 0, adapter: 'generic_nei', grid: null, properties: {}, notes: [],
+    durationTicks: null, euPerTick: null, voltageTier: null, inputs: null, outputs: null, ...fields,
+  })
+  const output = (key: string, slot = 0): NonNullable<RecipeSummary['outputs']>[number] =>
+    ({ key, slot, kind: 'item', amount: 1, min: 1, max: 1, chance: 10000, role: 'result' })
+  const choice = (key: string) => ({ key, amount: 1, chance: 10000, match: 'exact', consume: 'consume' })
+
+  test('omits the raw LootBags drop table, summarizes the bag, and keeps all 108 outputs in a scrollable region', () => {
+    const loot = recipe({ adapter: 'lootbags', outputs: Array.from({ length: 108 }, (_, index) => output(`i_drop${index}`, index)),
+      properties: { drops: [{ internals: 'rawLootData' }], minItems: 2, maxItems: 5, rarity: 'RARE', maxWeight: 2500, combineWithTrash: true } })
+    const props = renderWorkbench(createElement(PropertyList, { recipe: loot }))
+    expect(props).not.toMatch(/drops|rawLootData|internals|Min Items|Max Items/)
+    for (const text of ['Items per bag', '2–5', 'Rare', 'Max weight', '2,500', 'Combine with trash', 'Yes']) expect(props).toContain(text)
+    const card = renderWorkbench(createElement(RecipeCard, { recipe: loot, entities: {} }))
+    expect(card).toContain('class="recipe-slots scrollable" role="region"')
+    expect(card.match(/class="item-slot slot-filled"/g)).toHaveLength(108)
+    const smallCard = renderWorkbench(createElement(RecipeCard, { recipe: { ...loot, outputs: loot.outputs!.slice(0, 12) }, entities: {} }))
+    expect(smallCard).not.toContain('scrollable')
+  })
+
+  test('hides VendingMachine NBT and displays only localized or readable condition names', () => {
+    const trade = recipe({ adapter: 'vendingmachine', properties: { conditions: [
+      { class: 'example.integration.BqCondition', nbt: { QuestID: 1329, privateData: 'hidden' } },
+      { class: 'example.conditions.DailyResetCondition', nbt: { Timer: 1234 } },
+      { nbt: { NotAConditionName: true } },
+    ] } })
+    expect(renderWorkbench(createElement(PropertyList, { recipe: trade }))).toBe('')
+    for (const [lang, quest] of [['en_US', 'Quest Condition'], ['zh_CN', '任务条件']]) {
+      const card = renderWorkbench(createElement(RecipeCard, { recipe: trade, entities: {} }), lang)
+      expect(card).toContain(quest)
+      expect(card).toContain('Daily Reset Condition')
+      expect(card).not.toMatch(/BqCondition|example\.|QuestID|1329|privateData|1234|NotAConditionName/)
+    }
+  })
+
+  test('formats power, coil heat, gravity, furnace, world crafting and machine values', () => {
+    const stats = recipe({ properties: { energyMj: 3.25, energyRf: 33, coil_heat: 1800, low_gravity: true,
+      furnaceType: 'blast_furnace', worldCrafting: true, machine: 'mutagen_producer' } })
+    const en = renderWorkbench(createElement(PropertyList, { recipe: stats }))
+    for (const text of ['3.25 MJ', '33 RF', '1,800 K', 'Required', 'Blast Furnace', 'In-world crafting', 'Mutagen Producer']) expect(en).toContain(text)
+    const zh = renderWorkbench(createElement(PropertyList, { recipe: stats }), 'zh_CN')
+    for (const text of ['3.25 MJ', '33 RF', '1,800 K', '需要', '高炉', '世界内合成', '诱变剂生产机']) expect(zh).toContain(text)
+  })
+
+  test.each([
+    ['blockrenderer6343.integration.gregtech.GTNEIMultiblockHandler', 'structures'],
+    ['blockrenderer6343.integration.structurelib.StructureCompatNEIHandler', 'structures'],
+    ['StructureCompatNEIHandler', 'structures'],
+    ['gtneioreplugin.plugin.gregtech5.PluginGT5VeinStat', 'gt_oreveins'],
+    ['gtneioreplugin.plugin.gregtech5.PluginGT5SmallOreStat', 'gt_small_ores'],
+    ['gtneioreplugin.plugin.gregtech5.PluginGT5UndergroundFluid', 'gt_underground_fluids'],
+    ['com.kuba6000.mobsinfo.nei.MobHandler', 'mobs_drops'],
+    ['com.gtnewhorizon.cropsnh.compatibility.NEI.CropHandler', 'cropsnh_crops'],
+    ['tconstruct.plugins.nei.RecipeHandlerToolMaterials', 'tconstruct_materials'],
+    ['net.bdew.neiaddons.forestry.BeeBreedingHandler', 'genetics_mutations'],
+    ['BBABGuiRecipeTreeHandler', 'genetics_mutations'],
+  ])('links %s to %s even without a filterable item', (category, domain) => {
+    expect(recipeDomainLink(recipe({ category, outputs: [output('unindexed:raw@0')] }), {})).toBe(`/domains/${domain}`)
+  })
+
+  test('uses the first resolved input or output and falls back to the handler class for category aliases', () => {
+    const handler = 'tconstruct.plugins.nei.RecipeHandlerToolMaterials'
+    const item = summary('i_material#7', 'fixture:material@7', 'Material')
+    const entities = { [item.id]: item }
+    const withInput = recipe({ inputs: [{ slot: 0, kind: 'item', choices: [choice('missing'), choice(item.key)] }], outputs: [output('i_other')] })
+    expect(recipeDomainLink(withInput, entities, handler)).toBe('/domains/tconstruct_materials?item=i_material%237')
+    expect(recipeDomainLink({ ...withInput, inputs: null }, {}, handler)).toBe('/domains/tconstruct_materials?item=i_other')
+    expect(recipeDomainLink(withInput, entities, 'unrelated.BeeBreedingHandler')).toBeNull()
+    const card = renderWorkbench(createElement(RecipeCard, { recipe: { ...withInput, category: handler }, entities }), 'zh_CN')
+    expect(card).toContain('href="/domains/tconstruct_materials?item=i_material%237&amp;lang=zh_CN"')
+    expect(card).toContain('专题图鉴 →')
+  })
+})
+
 describe('production plan requests', () => {
   test('keeps recipe overrides and base material IDs independent and can undo either', () => {
     const initial = setRecipeOverride(emptyPlanChoices, 'i_steel', 'r_first')
@@ -185,11 +525,15 @@ describe('workbench language', () => {
     expect(t('zh_CN', 'chooseRecipe', { name: '$& {count}' })).toBe('为 $& {count} 选择配方')
   })
 
-  test('localizes all eleven known domains and leaves unknown IDs readable', () => {
-    expect(domainKeys).toHaveLength(11)
+  test('localizes all thirteen known domains and leaves unknown IDs readable', () => {
+    expect(domainKeys).toHaveLength(13)
     for (const domain of domainKeys) {
       expect(domainName(key => t('zh_CN', key), domain)).not.toBe(domainName(key => t('en_US', key), domain))
     }
+    expect(domainName(key => t('zh_CN', key), 'gt_small_ores')).toBe('格雷科技小矿')
+    expect(domainName(key => t('en_US', key), 'gt_small_ores')).toBe('GT Small Ores')
+    expect(domainName(key => t('zh_CN', key), 'tconstruct_materials')).toBe('匠魂工具材料')
+    expect(domainName(key => t('en_US', key), 'tconstruct_materials')).toBe("Tinkers' Materials")
     expect(domainName(key => t('zh_CN', key), 'future_domain')).toBe('future_domain')
   })
 })
