@@ -4,6 +4,8 @@
 /server/neonei-mcp
 /server/neonei-mcp.exe
 /server/bin/
+/web/node_modules/
+/web/dist/
 *.exe
 *.test
 *.out

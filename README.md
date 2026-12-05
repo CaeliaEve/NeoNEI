@@ -24,6 +24,10 @@ On Windows, build with `go build -o neonei.exe ./cmd/neonei` and run `./server/n
 
 Windows 上请构建 `neonei.exe` 并运行 `./server/neonei.exe`。服务默认监听 `http://127.0.0.1:3002`，`/api/v1/health` 显示当前 `catalogId`。向同一目录发布新快照后，服务默认每 `2s` 检查一次并热切换。使用 `--reload-interval 5s` 可修改间隔，设为 `0` 可关闭热重载。新快照校验失败时会继续提供旧快照。
 
+If you have a built frontend, open `http://127.0.0.1:3002/`. `serve` looks for `web/dist` under the working directory, then `../web/dist` relative to the executable. Use `--web-dir <dist-dir>` to point to a build containing `index.html`, or `--web-dir=none` (or `--web-dir=`) to disable web hosting.
+
+如已构建前端，可打开 `http://127.0.0.1:3002/`。`serve` 先查找工作目录下的 `web/dist`，再查找相对于可执行文件的 `../web/dist`。可用 `--web-dir <dist-dir>` 指定包含 `index.html` 的构建目录，或用 `--web-dir=none`（也可用 `--web-dir=`）关闭网页托管。
+
 Use repeatable `--locale` flags to add locale dump directories or individual `.jsonl.gz` files. `--icons` can point to an icon dump directory or an `icons.tar` file; it defaults to `icons.tar` in the main dump when present.
 
 可重复使用 `--locale` 添加语言导出目录或单个 `.jsonl.gz` 文件。`--icons` 可指定图标导出目录或 `icons.tar` 文件；默认读取主导出目录中的 `icons.tar`（如有）。

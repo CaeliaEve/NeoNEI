@@ -4,6 +4,8 @@ The default base URL is `http://127.0.0.1:3002`. All routes are read-only. Use t
 
 `neonei serve --reload-interval 2s` polls `current.json` for new snapshots (`0` disables polling). It verifies each replacement before serving it, keeps in-flight requests on their original snapshot, and continues serving the previous snapshot if verification fails. Check `/api/v1/health` or the `ETag` to identify the snapshot serving a request.
 
+`neonei serve --web-dir <dist-dir>` hosts a built frontend on the same origin as the API. The directory must contain `index.html` or startup fails. With the flag omitted, the server tries `web/dist` under the working directory, then `../web/dist` relative to the executable, and serves only the catalog API if neither contains `index.html`. Set `--web-dir=none` or `--web-dir=` to disable hosting. API and atlas routes are unchanged; missing frontend routes without a file extension load `index.html`, while missing files such as `/missing.js` return `404`.
+
 | GET route | Query parameters | Response |
 | --- | --- | --- |
 | `/api/v1/health` | — | `{status: "ok", catalogId}` |
@@ -74,7 +76,7 @@ Send one JSON object up to 64 KiB. The required `target` is a catalog item or fl
 
 JSON responses use `Content-Type: application/json; charset=utf-8`. The plan response uses `Cache-Control: no-store` with no `ETag`; other JSON responses use `Cache-Control: public, max-age=60`. PNG responses use `Content-Type: image/png`, `X-Content-Type-Options: nosniff`, and `Cache-Control: public, max-age=31536000, immutable`. GET responses use the quoted catalog ID as the `ETag`. A matching `If-None-Match` on a valid GET resource returns `304` with no body. Weak tags, comma-separated tags, and `*` are supported. Include a catalog ID query parameter in atlas URLs (for example, `?catalog=<catalogId>`) to avoid reusing a cached atlas after switching snapshots.
 
-All responses allow any origin via `Access-Control-Allow-Origin: *`. `OPTIONS` returns `204`; the CORS methods are `GET, POST, OPTIONS` and the allowed request headers are `Content-Type, If-None-Match`. The plan route accepts `POST` and `OPTIONS`; every other route accepts `GET` and `OPTIONS`.
+All catalog responses allow any origin via `Access-Control-Allow-Origin: *`. `OPTIONS` returns `204`; the CORS methods are `GET, POST, OPTIONS` and the allowed request headers are `Content-Type, If-None-Match`. The plan route accepts `POST` and `OPTIONS`; every other catalog route accepts `GET` and `OPTIONS`.
 
 Errors use `{"error":{"code":"not_found","message":"Resource not found."}}`. Status codes are `400 invalid_query` (invalid parameters or atlas filename), `404 not_found`, `405 method_not_allowed`, and `500 internal_error`.
 

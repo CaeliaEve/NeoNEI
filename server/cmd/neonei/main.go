@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -23,7 +24,7 @@ import (
 const (
 	compileUsage = "compile --dump <dir> [--locale <dir-or-file>]... [--icons <dir-or-tar>] --out <catalog-root>"
 	inspectUsage = "inspect --catalog <catalog-root>"
-	serveUsage   = "serve --catalog <catalog-root> [--addr 127.0.0.1:3002] [--reload-interval 2s]"
+	serveUsage   = "serve --catalog <catalog-root> [--addr 127.0.0.1:3002] [--reload-interval 2s] [--web-dir <dist-dir>]"
 )
 
 func main() {
@@ -99,10 +100,16 @@ func useCatalog(command string, args []string) error {
 	root := fs.String("catalog", "", "catalog root directory")
 	usage, address := inspectUsage, "127.0.0.1:3002"
 	var reloadInterval time.Duration
+	var webDir string
+	var webDirSet bool
 	if command == "serve" {
 		usage = serveUsage
 		fs.StringVar(&address, "addr", address, "HTTP listen address")
 		fs.DurationVar(&reloadInterval, "reload-interval", 2*time.Second, "catalog pointer check interval (0 disables)")
+		fs.Func("web-dir", "built frontend directory (auto-detected; empty or none disables)", func(value string) error {
+			webDir, webDirSet = value, true
+			return nil
+		})
 	}
 	if err := parseFlags(fs, args, usage); err != nil {
 		return err
@@ -114,7 +121,14 @@ func useCatalog(command string, args []string) error {
 		if reloadInterval < 0 {
 			return errors.New("--reload-interval cannot be negative")
 		}
-		return serve(*root, address, reloadInterval)
+		webRoot, err := resolveWebRoot(webDir, webDirSet)
+		if err != nil {
+			return err
+		}
+		if webRoot != nil {
+			defer webRoot.Close()
+		}
+		return serve(*root, address, reloadInterval, webRoot)
 	}
 	st, err := store.OpenCatalog(*root)
 	if err != nil {
@@ -128,7 +142,46 @@ func useCatalog(command string, args []string) error {
 	return json.NewEncoder(os.Stdout).Encode(meta)
 }
 
-func serve(root, address string, reloadInterval time.Duration) error {
+func resolveWebRoot(dir string, explicit bool) (*os.Root, error) {
+	if explicit {
+		if dir == "" || dir == "none" {
+			return nil, nil
+		}
+		root, err := openWebRoot(dir)
+		if err != nil {
+			return nil, fmt.Errorf("--web-dir %q: %w", dir, err)
+		}
+		return root, nil
+	}
+	if root, err := openWebRoot(filepath.Join("web", "dist")); err == nil {
+		return root, nil
+	}
+	if exe, err := os.Executable(); err == nil {
+		if root, err := openWebRoot(filepath.Join(filepath.Dir(exe), "..", "web", "dist")); err == nil {
+			return root, nil
+		}
+	}
+	return nil, nil
+}
+
+func openWebRoot(dir string) (*os.Root, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	info, err := root.Stat("index.html")
+	if err != nil {
+		root.Close()
+		return nil, fmt.Errorf("expected index.html in the frontend directory: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		root.Close()
+		return nil, errors.New("index.html is not a regular file")
+	}
+	return root, nil
+}
+
+func serve(root, address string, reloadInterval time.Duration, webRoot *os.Root) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	reloader, err := api.NewReloader(ctx, root)
@@ -141,7 +194,7 @@ func serve(root, address string, reloadInterval time.Duration) error {
 		return err
 	}
 	srv := &http.Server{
-		Handler:           reloader,
+		Handler:           api.NewWebHandler(reloader, webRoot),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      30 * time.Second,
