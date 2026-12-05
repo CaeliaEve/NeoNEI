@@ -3,7 +3,7 @@ import { api, atlasUrl } from '../api/client'
 import type { ItemPage, ItemSort, Kind, Meta } from '../api/types'
 import { pageNumber } from '../routes'
 import { useCatalog, useDebounced, useText } from '../state'
-import { clampPageInput, ItemGrid, lastPage } from './Ui'
+import { clampPageInput, FilterIcon, ItemGrid, lastPage } from './Ui'
 import { clearAtlasImageCache, warmAtlasImage } from './SpriteCanvas'
 
 const browserTokens = (input: string): string[] => input.match(/\S+/gu) ?? []
@@ -95,9 +95,10 @@ export function consumeWheelStep(
 
 export function computeBrowserLimit(width: number, height: number): number {
   if (width <= 0 || height <= 0) return 60
-  const cols = Math.max(4, Math.floor((width - 8) / 38))
-  const rows = Math.max(5, Math.floor((height - 8) / 38))
-  return Math.min(200, Math.max(40, cols * rows))
+  // The well has 5px padding on each edge; the last 36px slot needs no trailing 2px gap.
+  const cols = Math.max(1, Math.floor((width - 8) / 38))
+  const rows = Math.max(1, Math.floor((height - 8) / 38))
+  return Math.min(200, cols * rows)
 }
 
 export function stepNeiPage(page: number, last: number, delta: number): number {
@@ -161,6 +162,7 @@ export function ItemBrowser({ drawerOpen, onDrawerClose }: { drawerOpen?: boolea
   const grid = useRef<HTMLDivElement>(null)
   const search = useRef<HTMLDivElement>(null)
   const field = useRef<HTMLInputElement>(null)
+  const filterBtn = useRef<HTMLButtonElement>(null)
   const help = useRef<HTMLButtonElement>(null)
   const wheelState = useRef<WheelState>({ accum: 0, lastAt: -Infinity, lastTouchAt: -Infinity })
   const lastDirRef = useRef<1 | -1>(1)
@@ -170,6 +172,7 @@ export function ItemBrowser({ drawerOpen, onDrawerClose }: { drawerOpen?: boolea
   const [layoutReady, setLayoutReady] = useState(typeof document === 'undefined')
   const [editingPage, setEditingPage] = useState(false)
   const [pageDraft, setPageDraft] = useState('1')
+  const [filterOpen, setFilterOpen] = useState(false)
   const [syntaxOpen, setSyntaxOpen] = useState(false)
   const [focused, setFocused] = useState(false)
   const [highlight, setHighlight] = useState(0)
@@ -263,7 +266,9 @@ export function ItemBrowser({ drawerOpen, onDrawerClose }: { drawerOpen?: boolea
   const applyMeasuredSize = useEffectEvent((initial: boolean) => {
     const el = grid.current
     if (!el) return
-    const width = el.clientWidth, height = el.clientHeight
+    // Ignore any scrollbar on the retained page so it does not reduce the next page's capacity.
+    const box = el.getBoundingClientRect()
+    const width = box.width - 2 * el.clientLeft, height = box.height - 2 * el.clientTop
     if (width > 0 && height > 0) {
       const nextLimit = computeBrowserLimit(width, height)
       if (nextLimit !== limit) {
@@ -356,24 +361,31 @@ export function ItemBrowser({ drawerOpen, onDrawerClose }: { drawerOpen?: boolea
   }, [])
 
   useEffect(() => {
-    if (!syntaxOpen) return
+    if (!syntaxOpen && !filterOpen) return
     const outside = (event: PointerEvent) => {
-      if (!search.current?.contains(event.target as Node)) setSyntaxOpen(false)
+      if (!search.current?.contains(event.target as Node)) { setSyntaxOpen(false); setFilterOpen(false) }
     }
     const escape = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.key !== 'Escape'
         || (event.target instanceof Element && event.target.closest('dialog[open]'))) return
-      if (!grid.current?.getClientRects().length) { setSyntaxOpen(false); return }
+      if (!grid.current?.getClientRects().length) { setSyntaxOpen(false); setFilterOpen(false); return }
       event.preventDefault()
+      const wasFilter = filterOpen
       setSyntaxOpen(false)
-      if (search.current?.contains(document.activeElement) && document.activeElement !== field.current) help.current?.focus()
+      setFilterOpen(false)
+      if (search.current?.contains(document.activeElement) && document.activeElement !== field.current) {
+        (wasFilter ? filterBtn.current : help.current)?.focus()
+      }
     }
     document.addEventListener('pointerdown', outside, true)
     document.addEventListener('keydown', escape)
     return () => { document.removeEventListener('pointerdown', outside, true); document.removeEventListener('keydown', escape) }
-  }, [syntaxOpen])
+  }, [syntaxOpen, filterOpen])
   useEffect(() => {
-    if (searchOpen || !drawerOpen && grid.current?.getClientRects().length === 0) setSyntaxOpen(false)
+    if (searchOpen || !drawerOpen && grid.current?.getClientRects().length === 0) {
+      setSyntaxOpen(false)
+      setFilterOpen(false)
+    }
   }, [drawerOpen, searchOpen])
 
   const filter = (key: string, value: string) => {
@@ -383,8 +395,22 @@ export function ItemBrowser({ drawerOpen, onDrawerClose }: { drawerOpen?: boolea
     setLocalPage(1)
     updateQuery({ [key]: value, browserPage: null }, true)
   }
-  const chips = [...(ore ? [`#${ore}`] : []), ...exclude.map(term => `-${term}`)]
-  const suggestions = focused && !dismissed && !syntaxOpen ? matchModSuggestions(raw, mods) : []
+  const resetDropdownFilters = () => {
+    cancelUrlSync()
+    syncedUrlPageRef.current = 1
+    pageRef.current = 1
+    setLocalPage(1)
+    updateQuery({ kind: inlineKind ? undefined : 'all', mod: prefix ? undefined : '', sort: '', browserPage: null }, true)
+  }
+  const activeFilterCount = Number(kind !== 'all') + Number(!!mod) + Number(!!sort)
+  const hasResettableFilters = (!inlineKind && kind !== 'all') || (!prefix && !!mod) || !!sort
+  const queryChips = [...(ore ? [`#${ore}`] : []), ...exclude.map(term => `-${term}`)]
+  const controlChips = [
+    ...(!inlineKind && kind !== 'all' ? [{ key: 'kind', label: t(kind === 'fluid' ? 'fluids' : 'items'), clear: () => filter('kind', 'all') }] : []),
+    ...(!prefix && mod ? [{ key: 'mod', label: `@${mod}`, clear: () => filter('mod', '') }] : []),
+    ...(sort ? [{ key: 'sort', label: t(sort === 'nei' ? 'neiOrder' : 'relevance'), clear: () => filter('sort', '') }] : []),
+  ]
+  const suggestions = focused && !dismissed && !syntaxOpen && !filterOpen ? matchModSuggestions(raw, mods) : []
   const activeSuggestion = Math.min(highlight, suggestions.length - 1)
   const chooseMod = (modId: string) => {
     const next = raw.replace(trailingMod, token => `${token.slice(0, token.indexOf('@'))}@${modId} `)
@@ -407,8 +433,8 @@ export function ItemBrowser({ drawerOpen, onDrawerClose }: { drawerOpen?: boolea
         {drawerOpen && <button className="nei-button mini drawer-close" aria-label={t('close')} onClick={onDrawerClose}>×</button>}
       </div>
       <div className="browser-search" ref={search}>
-        <label htmlFor="item-browser-query">{t('filterItems')}</label>
-        <div className="browser-search-field">
+        <label className="sr-only" htmlFor="item-browser-query">{t('filterItems')}</label>
+        <div className="browser-search-field unified-search">
           <input ref={field} id="item-browser-query" type="search" role="combobox" placeholder={t('browserPlaceholder')}
             autoComplete="off" value={raw} aria-autocomplete="list" aria-expanded={suggestions.length > 0}
             aria-controls="item-browser-mods"
@@ -431,10 +457,52 @@ export function ItemBrowser({ drawerOpen, onDrawerClose }: { drawerOpen?: boolea
                 }
                 if (event.key === 'Escape') { event.preventDefault(); setDismissed(true); return }
               }
-              if (event.key === 'Escape' && !drawerOpen && !syntaxOpen) event.currentTarget.blur()
+              if (event.key === 'Escape' && !drawerOpen && !syntaxOpen && !filterOpen) event.currentTarget.blur()
             }} />
-          <button ref={help} className="nei-button mini syntax-toggle" aria-label={t('syntaxHelp')} title={t('syntaxHelp')}
-            aria-controls="item-browser-syntax" aria-expanded={syntaxOpen} onClick={() => setSyntaxOpen(open => !open)}>?</button>
+          <button ref={filterBtn} type="button" className={`u-btn${filterOpen || activeFilterCount > 0 ? ' active' : ''}`}
+            aria-label={t('browserFilters')} title={t('browserFilters')}
+            aria-controls="item-browser-filters" aria-expanded={filterOpen}
+            onClick={() => { setSyntaxOpen(false); setFilterOpen(open => !open) }}>
+            <FilterIcon />
+            {activeFilterCount > 0 && <span className="u-badge">{activeFilterCount}</span>}
+          </button>
+          <button ref={help} type="button" className={`u-btn syntax-toggle${syntaxOpen ? ' active' : ''}`}
+            aria-label={t('syntaxHelp')} title={t('syntaxHelp')}
+            aria-controls="item-browser-syntax" aria-expanded={syntaxOpen}
+            onClick={() => { setFilterOpen(false); setSyntaxOpen(open => !open) }}>?</button>
+        </div>
+        <div className="browser-filter-popover" id="item-browser-filters" hidden={!filterOpen}>
+          <div className="pop-row">
+            <span>{t('itemKind')}</span>
+            <div className="seg-group" role="group" aria-label={t('itemKind')}>
+              {([['all', 'allKinds'], ['item', 'items'], ['fluid', 'fluids']] as const).map(([value, label]) => (
+                <button key={value} type="button" className={`nei-button mini${kind === value ? ' selected' : ''}`}
+                  aria-pressed={kind === value} disabled={!!inlineKind}
+                  onClick={() => filter('kind', value)}>{t(label)}</button>
+              ))}
+            </div>
+          </div>
+          <div className="pop-row">
+            <label htmlFor="item-browser-mod-select">{t('mod')}</label>
+            <select id="item-browser-mod-select" aria-label={t('mod')} value={mod} disabled={!!prefix}
+              onChange={event => filter('mod', event.target.value)}>
+              <option value="">{t('allMods')}</option>
+              {mods.map(entry => <option key={entry.modId} value={entry.modId}>{entry.modId}</option>)}
+              {mod && !mods.some(entry => entry.modId === mod) && <option value={mod}>{mod}</option>}
+            </select>
+          </div>
+          <div className="pop-row">
+            <span>{t('sort')}</span>
+            <div className="seg-group" role="group" aria-label={t('sort')}>
+              {([['', 'auto'], ['nei', 'neiOrder'], ['relevance', 'relevance']] as const).map(([value, label]) => (
+                <button key={value || 'auto'} type="button" className={`nei-button mini${sort === value ? ' selected' : ''}`}
+                  aria-pressed={sort === value} onClick={() => filter('sort', value)}>{t(label)}</button>
+              ))}
+            </div>
+          </div>
+          {hasResettableFilters && <div className="pop-footer">
+            <button type="button" className="nei-button mini" onClick={resetDropdownFilters}>{t('resetFilters')}</button>
+          </div>}
         </div>
         <p className="syntax-popover" id="item-browser-syntax" hidden={!syntaxOpen}>{t('browserSyntax')}</p>
         <ul className="mod-suggestions" id="item-browser-mods" role="listbox" aria-label={t('modAutocomplete')} hidden={!suggestions.length}>
@@ -445,27 +513,22 @@ export function ItemBrowser({ drawerOpen, onDrawerClose }: { drawerOpen?: boolea
           </li>)}
         </ul>
       </div>
-      {chips.length > 0 && <div className="browser-chips">{chips.map(token => (
-        <button className="nei-button mini" key={token} title={token} aria-label={t('removeBrowserFilter', { token })}
-          onClick={() => filter('bq', removeBrowserToken(raw, token))}>
-          <span>{token}</span><span aria-hidden="true">×</span>
-        </button>
-      ))}</div>}
-      <div className="browser-filters">
-        <select aria-label={t('itemKind')} value={kind} disabled={!!inlineKind} onChange={event => filter('kind', event.target.value)}>
-          <option value="all">{t('allKinds')}</option><option value="item">{t('items')}</option><option value="fluid">{t('fluids')}</option>
-        </select>
-        <select aria-label={t('mod')} value={mod} disabled={!!prefix} onChange={event => filter('mod', event.target.value)}>
-          <option value="">{t('allMods')}</option>
-          {mods.map(entry => <option key={entry.modId} value={entry.modId}>{entry.modId}</option>)}
-          {mod && !mods.some(entry => entry.modId === mod) && <option value={mod}>{mod}</option>}
-        </select>
-        <select aria-label={t('sort')} value={sort} onChange={event => filter('sort', event.target.value)}>
-          <option value="">{t('auto')}</option><option value="nei">{t('neiOrder')}</option><option value="relevance">{t('relevance')}</option>
-        </select>
-      </div>
+      {(queryChips.length > 0 || controlChips.length > 0) && <div className="browser-chips">
+        {queryChips.map(token => (
+          <button type="button" className="nei-button mini" key={token} title={token} aria-label={t('removeBrowserFilter', { token })}
+            onClick={() => filter('bq', removeBrowserToken(raw, token))}>
+            <span>{token}</span><span aria-hidden="true">×</span>
+          </button>
+        ))}
+        {controlChips.map(chip => (
+          <button type="button" className="nei-button mini" key={chip.key} title={chip.label} aria-label={t('removeBrowserFilter', { token: chip.label })}
+            onClick={chip.clear}>
+            <span>{chip.label}</span><span aria-hidden="true">×</span>
+          </button>
+        ))}
+      </div>}
       <div className="nei-browser-pager">
-        <button className="nei-button mini" aria-label={t('previousPage')} title={t('prevPageHint')}
+        <button type="button" className="nei-button mini" aria-label={t('previousPage')} title={t('prevPageHint')}
           disabled={!displayed || last <= 1} onClick={event => stepBy(event.shiftKey ? -10 : -1)}>‹</button>
         {editingPage ? (
           <input type="number" className="pager-input nei-page-input" min={1} max={last} autoFocus
@@ -481,19 +544,21 @@ export function ItemBrowser({ drawerOpen, onDrawerClose }: { drawerOpen?: boolea
               commitPageDraft(event.currentTarget.value)
             }} />
         ) : (
-          <button className="nei-page-display" title={t('jumpPageHint')} disabled={!displayed || last <= 1}
+          <button type="button" className="nei-page-display"
+            title={displayed ? `${t('jumpPageHint')} · ${t('entries', { count: displayed.total.toLocaleString() })}` : t('jumpPageHint')}
+            disabled={!displayed || last <= 1}
             aria-live="polite" onClick={() => { cancelEdit.current = false; setPageDraft(String(currentPage)); setEditingPage(true) }}>
-            {displayed ? `${currentPage} / ${last}` : '— / —'}
+            {displayed ? <>{currentPage} / {last} <span className="nei-page-total">· {displayed.total.toLocaleString()}</span></> : '— / —'}
           </button>
         )}
-        <button className="nei-button mini" aria-label={t('nextPage')} title={t('nextPageHint')}
+        <button type="button" className="nei-button mini" aria-label={t('nextPage')} title={t('nextPageHint')}
           disabled={!displayed || last <= 1} onClick={event => stepBy(event.shiftKey ? 10 : 1)}>›</button>
       </div>
       <div className="browser-slots" ref={grid} onPointerDownCapture={() => flushPageToUrl()}>
         {activeError ? (
           <div className="panel-message" role="alert">
             <p>{activeError.message}</p>
-            <button className="nei-button" onClick={() => { setFetched(undefined); setAttempt(n => n + 1) }}>{t('retry')}</button>
+            <button type="button" className="nei-button" onClick={() => { setFetched(undefined); setAttempt(n => n + 1) }}>{t('retry')}</button>
           </div>
         ) : !catalogId ? (
           <p className="panel-message">{t('waiting')}</p>
@@ -505,8 +570,6 @@ export function ItemBrowser({ drawerOpen, onDrawerClose }: { drawerOpen?: boolea
           <p className="panel-message" role="status">{t('loading')}</p>
         ) : null}
       </div>
-      <p className="browser-legend"><kbd>{t('wheel')}</kbd> {t('wheelPage')} · <kbd>Shift</kbd> ±10 · <kbd title={t('recipes')}>R</kbd>{' '}
-        <kbd title={t('uses')}>U</kbd>{' '}<kbd title={t('bookmark')}>A</kbd></p>
     </aside>
   )
 }

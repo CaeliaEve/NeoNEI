@@ -1,6 +1,7 @@
 import type { CategorySummary, Entities, RecipeSummary } from '../api/types'
 import { McText } from '../components/McText'
 import { CatalystBanner, CategoryLabel, Link } from '../components/Ui'
+import { VoltageBadge } from '../components/VoltageBadge'
 import { resolveEntity } from '../domains/helpers'
 import type { domainKeys } from '../i18n'
 import { categoryPath, domainPath, withQuery } from '../routes'
@@ -23,7 +24,7 @@ export function recipeLayout(recipe: Pick<RecipeSummary, 'adapter' | 'category' 
 }
 
 export function isWideRecipe({ adapter, grid, inputs, outputs }: Pick<RecipeSummary, 'adapter' | 'grid' | 'inputs' | 'outputs'>): boolean {
-  return adapter === 'avaritia' || (grid?.width ?? 0) > 3 || (inputs?.length ?? 0) + (outputs?.length ?? 0) > 12
+  return adapter === 'avaritia' || (grid?.width ?? 0) > 3 || (adapter !== 'lootbags' && (inputs?.length ?? 0) + (outputs?.length ?? 0) > 12)
 }
 
 const layouts = { grid: GridRecipe, machine: MachineRecipe, altar: AltarRecipe }
@@ -63,8 +64,12 @@ export function RecipeCard({ category, recipe, entities, showCatalysts = true }:
   const t = useText()
   const layout = recipeLayout(recipe, category?.handler)
   const LayoutBody = layouts[layout]
-  const fake = properties(recipe).fake === true
+  const data = properties(recipe)
+  const fake = data.fake === true
   const domain = recipeDomainLink(recipe, entities, category?.handler)
+  const lootRarity = recipe.adapter === 'lootbags' && typeof data.rarity === 'string'
+    ? ({ common: 'common', uncommon: 'uncommon', rare: 'rare', epic: 'epic', legendary: 'legendary' } as const)[data.rarity.toLowerCase() as 'common']
+    : undefined
   return (
     <article className="recipe-card" data-layout={layout} data-wide={isWideRecipe(recipe) ? 'true' : undefined}>
       <header className="recipe-heading">
@@ -72,7 +77,9 @@ export function RecipeCard({ category, recipe, entities, showCatalysts = true }:
           {category ? <CategoryLabel category={category} count={false} /> : recipe.category}
         </Link></h3>
         <div className="recipe-tags">{fake && <span className="fake-tag" title={t('fakeHint')}>{t('fake')}</span>}
-          <span className="adapter-tag">{recipe.adapter}</span>
+          {recipe.voltageTier ? <VoltageBadge tier={recipe.voltageTier} />
+            : lootRarity ? <span className="adapter-tag" title={recipe.adapter}>{t(lootRarity)}</span>
+              : <span className="adapter-tag" title={recipe.adapter}>{recipe.adapter}</span>}
           {domain && <Link className="nei-button mini" to={domain}>{t('openInDomain')}</Link>}
         </div>
       </header>

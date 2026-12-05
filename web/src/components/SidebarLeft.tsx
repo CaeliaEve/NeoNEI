@@ -1,11 +1,8 @@
-import { useEffect, useId, type ReactNode } from 'react'
+import { type ReactNode } from 'react'
 import type { TextKey } from '../i18n'
 import type { Route } from '../routes'
-import { itemPath } from '../routes'
-import { toItemSummary, useCatalog, useText, type SavedItem } from '../state'
+import { toItemSummary, useCatalog, useText } from '../state'
 import { ItemSlot } from './ItemSlot'
-import { ItemSprite } from './ItemSprite'
-import { McText } from './McText'
 import { GearIcon } from './SettingsDialog'
 import { Link } from './Ui'
 
@@ -59,27 +56,6 @@ export function PrimaryNav({ drawer = false, onNavigate }: { drawer?: boolean; o
   </nav>
 }
 
-function RecentItem({ saved }: { saved: SavedItem }) {
-  const { catalogId, navigate, setSlot } = useCatalog()
-  const owner = useId()
-  const item = toItemSummary(saved, catalogId)
-  useEffect(() => () => setSlot(active => active?.owner === owner ? null : active), [setSlot, owner])
-  const hide = () => setSlot(active => active?.owner === owner ? null : active)
-  const show = (x: number, y: number) => setSlot({ owner, item, notes: [], x, y, canOpen: true })
-  return <li>
-    <Link to={itemPath(item.id, 'produce')} className="recent-item" onClick={hide}
-      onContextMenu={event => { event.preventDefault(); hide(); navigate(itemPath(item.id, 'use')) }}
-      onMouseEnter={event => show(event.clientX, event.clientY)} onMouseLeave={hide}
-      onFocus={event => {
-        const rect = event.currentTarget.getBoundingClientRect()
-        show(rect.right, rect.bottom)
-      }} onBlur={hide}>
-      <ItemSprite icon={item} catalogId={catalogId} size={20} kind={item.kind} />
-      <span><McText text={item.name} /></span>
-    </Link>
-  </li>
-}
-
 export function SidebarLeft({ drawerOpen, onDrawerClose }: { drawerOpen?: boolean; onDrawerClose?: () => void }) {
   const {
     catalogId, bookmarks, recent, clearRecent, back, canBack, forward, canForward,
@@ -123,10 +99,11 @@ export function SidebarLeft({ drawerOpen, onDrawerClose }: { drawerOpen?: boolea
           </div> : <p>{t('addBookmarkHint')}</p>}
         </section>
         <section className="sidebar-section recent-section">
-          <h2>{t('history')}{recent.length > 0 &&
+          <h2><span>{t('history')}</span>{recent.length > 0 &&
             <button type="button" className="nei-button mini" onClick={clearRecent}>{t('clearHistory')}</button>}</h2>
-          {recent.length > 0 ? <ul className="saved-list">{recent.map(item => <RecentItem key={item.id} saved={item} />)}</ul>
-            : <p>{t('noHistory')}</p>}
+          {recent.length > 0 ? <div className="browser-slots recent-grid">
+            {recent.slice(0, 8).map(item => <ItemSlot key={item.id} size={28} stacks={[{ item: toItemSummary(item, catalogId) }]} />)}
+          </div> : <p>{t('noHistory')}</p>}
         </section>
       </>}
       <div className="sidebar-footer">

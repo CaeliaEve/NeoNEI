@@ -121,16 +121,41 @@ export function CatalystBanner({ catalysts, entities, initialLimit = 12 }: {
   </div>
 }
 
-export function RecipeToolbar({ data, onPage }: { data?: Paging; onPage: (page: number) => void }) {
+export function FilterIcon() {
+  return (
+    <svg className="filter-icon" viewBox="0 0 16 16" aria-hidden="true">
+      <path fill="currentColor" d="M2 2h12v2h-2v2h-2v2H9v6H7V8H6V6H4V4H2z" />
+    </svg>
+  )
+}
+
+export function RecipeFilterButton({ open, onToggle, activeCount, controls }: {
+  open: boolean; onToggle: () => void; activeCount: number; controls: string
+}) {
+  const t = useText()
+  return (
+    <button type="button" className={`nei-button mini filter-toggle-btn${open || activeCount > 0 ? ' selected' : ''}`}
+      aria-expanded={open} aria-controls={controls} onClick={onToggle}>
+      <FilterIcon /> {t('filterToggle')}{activeCount > 0 ? ` (${activeCount})` : ''}{' '}
+      <span aria-hidden="true">{open ? '▴' : '▾'}</span>
+    </button>
+  )
+}
+
+export function RecipeToolbar({ data, onPage, open = true, showPager = true, id }: {
+  data?: Paging; onPage: (page: number) => void; open?: boolean; showPager?: boolean; id?: string
+}) {
   const { recipeCols, setRecipeCols } = useCatalog()
   const t = useText()
-  return <div className="recipe-toolbar">
+  if (!open) return null
+  const multiPage = !!data && lastPage(data) > 1
+  return <div className="recipe-toolbar" id={id}>
     <RecipeFilters />
     <div className="recipe-toolbar-actions">
-      <button className="nei-button mini" onClick={() => setRecipeCols(recipeCols === 2 ? 1 : 2)}>
-        {t(recipeCols === 2 ? 'oneColumn' : 'twoColumns')}
+      <button type="button" className="nei-button mini" onClick={() => setRecipeCols(recipeCols === 2 ? 1 : 2)}>
+        {t(recipeCols === 2 ? 'twoColumns' : 'oneColumn')}
       </button>
-      <Pager data={data} compact onPage={onPage} />
+      {showPager && multiPage && <Pager data={data} compact onPage={onPage} />}
     </div>
   </div>
 }
@@ -163,11 +188,20 @@ export function CategoryLabel({ category, count = true }: { category: CategorySu
 type Tier = VoltageTier | ''
 type TierBound = 'minVoltageTier' | 'maxVoltageTier'
 const tierValue = (value: string | null): Tier => voltageTiers.find(tier => tier === value) ?? ''
-const recipeFilterKeys = ['adapter', 'voltageTier', 'minVoltageTier', 'maxVoltageTier', 'circuit', 'special', 'category'] as const
+const recipeFilterControlKeys = ['adapter', 'voltageTier', 'minVoltageTier', 'maxVoltageTier', 'circuit', 'special'] as const
+const recipeFilterKeys = [...recipeFilterControlKeys, 'category'] as const
 const clearRecipePage = { category: null, page: null }
 export const resetRecipeFilters = {
   ...Object.fromEntries(recipeFilterKeys.map(key => [key, null])),
   page: null,
+}
+
+export function countActiveRecipeFilters(query: URLSearchParams): number {
+  const parsed = parseRecipeFilters(query)
+  return Number(!!parsed.adapter)
+    + Number(!!(parsed.voltageTier || parsed.minVoltageTier || parsed.maxVoltageTier))
+    + Number(parsed.circuit !== undefined)
+    + Number(!!parsed.special)
 }
 
 export function parseCircuit(value: string | null) {

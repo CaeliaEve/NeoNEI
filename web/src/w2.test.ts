@@ -21,13 +21,13 @@ import {
   triangulateStructureQuad, unpackStructureColor, type StructureQuad,
 } from './domains/helpers'
 import { domainKeys, domainName, t } from './i18n'
-import { RecipeCard, recipeDomainLink } from './recipes/RecipeCard'
+import { isWideRecipe, RecipeCard, recipeDomainLink } from './recipes/RecipeCard'
 import { PropertyList } from './recipes/parts'
 import { withQuery } from './routes'
 import * as state from './state'
 import { CatalogProvider, parseImportedBookmarks, toItemSummary } from './state'
 import { CategoryIndex, CategoryView, filterCategories } from './views/CategoryView'
-import { ItemDetail } from './views/ItemDetail'
+import { ItemDetail, sortItemFacets, sortItemRecipes } from './views/ItemDetail'
 import { defaultPlanOptions, emptyPlanChoices, fitsVoltage, hasPositiveYield, makePlanRequest, setRecipeOverride, toggleBaseItem } from './views/planner'
 
 const summary = (id: string, key: string, name: string, kind: ItemSummary['kind'] = 'item'): ItemSummary => ({
@@ -190,12 +190,15 @@ describe('atlas effects', () => {
 })
 
 describe('advanced item browser controls', () => {
-  test('shows removable ore and exclude chips and locks inline mod and kind overrides', () => {
+  test('shows removable ore and exclude chips and locks inline mod and kind overrides inside the unified filter popover', () => {
     clearBrowserCache()
     const view = renderWorkbench(createElement(ItemBrowser), 'en_US',
       withQuery('/', { bq: 'anti-matter @gregtech #ingot* -hot $fluid', mod: 'IC2', kind: 'item' }))
-    expect(view).toMatch(/<select aria-label="Mod" disabled="">.*<option value="GregTech" selected="">GregTech<\/option>/)
-    expect(view).toMatch(/<select aria-label="Item kind" disabled="">.*<option value="fluid" selected="">Fluids<\/option>/)
+    expect(view).toContain('class="browser-search-field unified-search"')
+    expect(view).toContain('aria-label="Item filters"')
+    expect(view).toContain('class="u-badge">2</span>')
+    expect(view).toMatch(/<select id="item-browser-mod-select" aria-label="Mod" disabled="">.*<option value="GregTech" selected="">GregTech<\/option>/)
+    expect(view).toMatch(/aria-label="Item kind">.*aria-pressed="true" disabled="">Fluids<\/button>/)
     expect(view).toContain('aria-label="Remove filter #ingot*"')
     expect(view).toContain('aria-label="Remove filter -hot"')
     expect(view).toContain('aria-label="Search syntax"')
@@ -203,9 +206,13 @@ describe('advanced item browser controls', () => {
     expect(view).not.toContain('class="browser-syntax"')
     const unknown = renderWorkbench(createElement(ItemBrowser), 'en_US', withQuery('/', { bq: '@unlisted' }))
     expect(unknown).toContain('<option value="unlisted" selected="">unlisted</option>')
+    const viaFilter = renderWorkbench(createElement(ItemBrowser), 'en_US', withQuery('/', { kind: 'fluid', mod: 'GregTech', sort: 'nei' }))
+    expect(viaFilter).toContain('aria-label="Remove filter Fluids"')
+    expect(viaFilter).toContain('aria-label="Remove filter @GregTech"')
+    expect(viaFilter).toContain('aria-label="Remove filter NEI order"')
   })
 
-  test('places the NEI three-part wrap pager above the slot grid with Shift ±10 hints', () => {
+  test('places the NEI three-part wrap pager above the slot grid without bottom legend clutter', () => {
     clearBrowserCache()
     const en = renderWorkbench(createElement(ItemBrowser), 'en_US', '/')
     expect(en.indexOf('class="nei-browser-pager"')).toBeGreaterThan(-1)
@@ -214,7 +221,7 @@ describe('advanced item browser controls', () => {
     expect(en).toContain('title="Previous page (Shift+click: -10, wraps)"')
     expect(en).toContain('title="Next page (Shift+click: +10, wraps)"')
     expect(en).toContain('title="Click to jump to page"')
-    expect(en).toContain('<kbd>Shift</kbd> ±10')
+    expect(en).not.toContain('class="browser-legend"')
     expect(en).not.toContain('class="browser-paging"')
     const zh = renderWorkbench(createElement(ItemBrowser), 'zh_CN', '/')
     expect(zh).toContain('title="上一页（Shift+点击 -10 页，支持首尾循环）"')
@@ -270,8 +277,8 @@ describe('saved item shelves', () => {
     const drawer = renderWorkbench(createElement(SidebarLeft, { drawerOpen: true }))
     expect(drawer.match(/class="nei-button nav-button"/g)).toHaveLength(5)
     expect(drawer).toContain('width:32px;height:32px')
-    expect(drawer).toContain('class="recent-item"')
-    expect(drawer).toContain('width:20px;height:20px')
+    expect(drawer).toContain('class="browser-slots recent-grid"')
+    expect(drawer).toContain('width:28px;height:28px')
   })
 })
 
@@ -792,6 +799,15 @@ describe('adapter readouts and domain links', () => {
     const card = renderWorkbench(createElement(RecipeCard, { recipe: loot, entities: {} }))
     expect(card).toContain('class="recipe-slots scrollable" role="region"')
     expect(card.match(/class="item-slot slot-filled"/g)).toHaveLength(108)
+    expect(isWideRecipe(loot)).toBe(false)
+    expect(card).not.toContain('data-wide="true"')
+    expect(card).toContain('Items per bag 2–5 · Max weight 2,500')
+    expect(card).toContain('Loot details')
+    expect(sortItemFacets([
+      { id: 'loot', name: 'LootBags', plainName: 'LootBags', handler: '', adapter: 'lootbags', order: 0, locale: 'en_US', iconAtlas: null, iconX: null, iconY: null, catalysts: [], recipeCount: 1 },
+      { id: 'asm', name: 'Assembler', plainName: 'Assembler', handler: '', adapter: 'gt5u', order: 1, locale: 'en_US', iconAtlas: null, iconX: null, iconY: null, catalysts: [], recipeCount: 1 },
+    ]).map(entry => entry.id)).toEqual(['asm', 'loot'])
+    expect(sortItemRecipes([loot, recipe({ id: 'r_gt', adapter: 'gt5u' })]).map(entry => entry.id)).toEqual(['r_gt', 'r_test'])
     const smallCard = renderWorkbench(createElement(RecipeCard, { recipe: { ...loot, outputs: loot.outputs!.slice(0, 12) }, entities: {} }))
     expect(smallCard).not.toContain('scrollable')
   })

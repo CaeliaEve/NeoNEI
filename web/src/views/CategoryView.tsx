@@ -1,9 +1,12 @@
-import { useState } from 'react'
+import { useId, useState } from 'react'
 import { api } from '../api/client'
 import type { CategorySummary } from '../api/types'
 import { McText } from '../components/McText'
 import { ItemSprite } from '../components/ItemSprite'
-import { BreadcrumbBar, CatalystBanner, CategoryLabel, Link, Pager, PanelTitle, QueryState, RecipeToolbar, useRecipeFilters } from '../components/Ui'
+import {
+  BreadcrumbBar, CatalystBanner, CategoryLabel, countActiveRecipeFilters, lastPage, Link, Pager, PanelTitle, QueryState,
+  RecipeFilterButton, RecipeToolbar, useRecipeFilters,
+} from '../components/Ui'
 import { RecipeCard } from '../recipes/RecipeCard'
 import { categoryPath, pageNumber } from '../routes'
 import { useCatalog, useResource, useText } from '../state'
@@ -48,12 +51,19 @@ export function CategoryIndex() {
 export function CategoryView({ id }: { id: string }) {
   const { catalogId, lang, query, updateQuery, recipeCols } = useCatalog()
   const t = useText()
+  const toolbarId = useId()
+  const [filterOpen, setFilterOpen] = useState(false)
   const page = pageNumber(query.get('page'))
   const filters = useRecipeFilters()
+  const activeFilterCount = countActiveRecipeFilters(query)
+  const toolbarExpanded = filterOpen || activeFilterCount > 0
   const scope = ['category recipes', id, lang, filters]
   const result = useResource([...scope, page],
     signal => api.categoryRecipes(id, { lang, ...filters, page, limit: 12 }, signal), catalogId, scope)
   const data = result.data ?? result.previousData
+  const paging = data && { ...data, page }
+  const multiPage = !!paging && lastPage(paging) > 1
+  const changePage = (next: number) => updateQuery({ page: next === 1 ? null : next })
   return <>
     <BreadcrumbBar backTo="/categories" backLabel={t('categories')}
       crumbs={[{ label: t('categories'), to: '/categories' }, { label: data?.category.plainName ?? id }]}
@@ -63,7 +73,12 @@ export function CategoryView({ id }: { id: string }) {
       <McText text={data?.category.name ?? id} />
     </PanelTitle>
     {!!data?.category.catalysts?.length && <CatalystBanner key={id} catalysts={data.category.catalysts} entities={data.entities} />}
-    <RecipeToolbar data={data && { ...data, page }} onPage={next => updateQuery({ page: next === 1 ? null : next })} />
+    <div className="recipe-strip-bar">
+      {multiPage && <Pager data={paging} compact onPage={changePage} />}
+      <RecipeFilterButton open={toolbarExpanded} onToggle={() => setFilterOpen(open => !open)}
+        activeCount={activeFilterCount} controls={toolbarId} />
+    </div>
+    <RecipeToolbar id={toolbarId} open={toolbarExpanded} data={paging} onPage={changePage} showPager={false} />
     <QueryState result={result}>
       {data && <>
         {data.recipes.length === 0 && <p className="panel-message">{t('noRecipes')}</p>}
@@ -71,7 +86,7 @@ export function CategoryView({ id }: { id: string }) {
           {data.recipes.map(recipe => <RecipeCard key={recipe.id} recipe={recipe}
             category={data.category} entities={data.entities} showCatalysts={false} />)}
         </div></div>
-        <Pager data={data} onPage={next => updateQuery({ page: next === 1 ? null : next })} />
+        {lastPage(data) > 1 && <Pager data={data} onPage={changePage} />}
       </>}
     </QueryState>
   </>

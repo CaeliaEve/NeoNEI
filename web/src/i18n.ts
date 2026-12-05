@@ -56,6 +56,8 @@ const messages = {
   breadcrumbs: ['Breadcrumbs', '当前位置'], stackLimit: ['Stack limit: {count}', '堆叠上限：{count}'], planItem: ['Plan', '规划'],
   expandDetails: ['Expand details', '展开详情'], collapseDetails: ['Collapse details', '收起详情'],
   detailCounts: ['(Lore: {lore} · Ores: {ores} · Domains: {domains})', '（Lore {lore}行 · 矿词 {ores} · 专题 {domains}）'],
+  filterToggle: ['Filter', '筛选'], browserFilters: ['Item filters', '物品筛选'],
+  lootDetails: ['Loot details', '战利品详情'], hideDetails: ['Hide details', '收起详情'],
   allCategoriesJump: ['All {count} categories…', '全部 {count} 个分类…'],
   twoColumns: ['⊞ Two columns', '⊞ 双列'], oneColumn: ['☰ One column', '☰ 单列'],
   pageNumber: ['Page number', '页码'], syntaxHelp: ['Search syntax', '搜索语法'], modAutocomplete: ['Mod suggestions', '模组建议'],

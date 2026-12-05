@@ -62,7 +62,8 @@ describe('@mod item queries', () => {
 
 describe('item browser capacity and suggestions', () => {
   test.each([
-    [0, 700, 60], [360, -1, 60], [356, 602, 135], [1300, 1300, 200], [90, 70, 40],
+    [0, 700, 60], [360, -1, 60], [356, 602, 135], [1300, 1300, 200],
+    [90, 70, 2], [240, 142, 18], [333, 148, 24],
     [312, 388, 80], [311, 387, 63],
   ])('fits a %d × %d slot well to %d items', (width, height, limit) => {
     expect(computeBrowserLimit(width, height)).toBe(limit)
