@@ -5,14 +5,17 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
 	"image/color"
 	"image/png"
+	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -438,6 +441,167 @@ func TestSupplementalDiagnostics(t *testing.T) {
 				t.Fatalf("diagnostics: compile=%d meta=%d diagnosticCount=%d want=%d", res.Counts.Diagnostics, m.Counts.Diagnostics, m.DiagnosticCount, want)
 			}
 		})
+	}
+}
+
+func TestReadAnimations(t *testing.T) {
+	dir := t.TempDir()
+	if got := must(dump.ReadAnimations(dir))(t); got == nil || len(got) != 0 {
+		t.Fatalf("missing animations: %v", got)
+	}
+	path := filepath.Join(dir, "animations.json")
+	check(t, os.WriteFile(path, []byte(`{
+		"i_test":{"frames":["i_test","i_test_f01"],"frameTimesMs":[25,150]},
+		"single":{"frames":["single"],"frameTimesMs":[50]},
+		"short":{"frames":["short","short_f01"],"frameTimesMs":[50]},
+		"zero":{"frames":["zero","zero_f01"],"frameTimesMs":[30,0]},
+		"wrong":{"frames":["wrong",123],"frameTimesMs":[30,40]},
+		"missing_key":{"frames":["missing_key",null],"frameTimesMs":[30,40]},
+		"null":null
+	}`), 0644))
+	want := map[string]dump.SpriteAnimation{"i_test": {Frames: []string{"i_test", "i_test_f01"}, FrameTimesMs: []int{25, 150}}}
+	if got := must(dump.ReadAnimations(dir))(t); !reflect.DeepEqual(got, want) {
+		t.Fatalf("animations: got %v, want %v", got, want)
+	}
+	for _, bad := range []string{`{"x":`, `[]`, `null`} {
+		check(t, os.WriteFile(path, []byte(bad), 0644))
+		if _, err := dump.ReadAnimations(dir); err == nil || !strings.Contains(err.Error(), "animations.json") {
+			t.Errorf("invalid document %q: %v", bad, err)
+		}
+	}
+	if _, err := dump.ReadAnimations(dir + string(os.PathSeparator) + ".."); err == nil {
+		t.Error("accepted a parent path")
+	}
+
+	archive := filepath.Join(dir, "icons.tar")
+	writeIconTar(t, archive, tarIcon{"i_test_f01", image.NewNRGBA(image.Rect(0, 0, 1, 1))})
+	var keys []string
+	check(t, dump.ReadIconsTar(archive, func(key string, r io.Reader) error {
+		keys = append(keys, key)
+		_, err := png.Decode(r)
+		return err
+	}))
+	if !slices.Equal(keys, []string{"i_test_f01"}) {
+		t.Fatalf("archived frame keys: %v", keys)
+	}
+}
+
+func TestCompileAnimatedCatalog(t *testing.T) {
+	const visible, hidden, ghost = "fixture:visible@0", "fixture:hidden@0", "ghost:only@0"
+	opts := fixture(t)
+	opts.LocaleInputs = nil
+	writeLines(t, opts.DumpDir, "items.jsonl.gz",
+		dump.Item{Key: visible, Registry: "fixture:visible", ModID: "fixture", IconKey: "i_visible", Ores: []string{"ingotTest"}},
+		dump.Item{Key: hidden, Registry: "fixture:hidden", ModID: "fixture", IconKey: "i_hidden", Hidden: true, HasEffect: true, Ores: []string{"ingotTest", "hiddenInline"}},
+		dump.Item{Key: ghost, Registry: "ghost:only", ModID: "ghost", Hidden: true})
+	writeLines(t, opts.DumpDir, "ore_dict.jsonl.gz",
+		dump.OreGroup{Ore: "ingotTest", Members: []string{hidden, visible}}, dump.OreGroup{Ore: "hiddenGroup", Members: []string{ghost}})
+	writeLines(t, opts.DumpDir, "locales/zh_CN.jsonl.gz",
+		dump.LocaleEntry{Kind: "item", Key: hidden, Name: "§b隐藏物品", Tooltip: []string{"Hidden tooltip"}},
+		dump.LocaleEntry{Kind: "item", Key: visible, Name: "Visible sample"})
+	writeLines(t, opts.DumpDir, "recipes.jsonl.gz", dump.Recipe{Category: assembler, Adapter: "gt5u",
+		Inputs:  []dump.RecipeInput{{Kind: "item", Choices: []dump.RecipeChoice{{Key: hidden}}}},
+		Outputs: []dump.RecipeOutput{{Kind: "item", Key: visible}}})
+
+	anim := func(key string, ms int) dump.SpriteAnimation {
+		return dump.SpriteAnimation{Frames: []string{key, key + "_f01"}, FrameTimesMs: []int{ms, ms * 2}}
+	}
+	extra := filepath.Join(opts.DumpDir, "icon-dump")
+	check(t, os.Mkdir(extra, 0755))
+	opts.IconsInput = filepath.Join(extra, "icons.tar")
+	tile := image.NewNRGBA(image.Rect(0, 0, 1, 1))
+	writeIconTar(t, opts.IconsInput, tarIcon{"i_hidden_f01", tile}, tarIcon{"i_hidden", tile},
+		tarIcon{"i_visible", tile}, tarIcon{"f_molten_f01", tile}, tarIcon{"f_molten", tile})
+	writeIconTar(t, filepath.Join(opts.DumpDir, "block_textures.tar"), tarIcon{"b_casing_f01", tile}, tarIcon{"b_casing", tile})
+	writeJSON(t, filepath.Join(opts.DumpDir, "animations.json"), map[string]dump.SpriteAnimation{
+		"i_hidden": anim("i_hidden", 25), "i_visible": anim("i_visible", 35), "b_casing": anim("b_casing", 45),
+	})
+	writeJSON(t, filepath.Join(extra, "animations.json"), map[string]dump.SpriteAnimation{
+		"i_hidden": anim("i_hidden", 100), "f_molten": anim("f_molten", 60),
+	})
+	writeLines(t, opts.DumpDir, "domains/structures.jsonl.gz", dump.DomainRecord{Domain: "structures", ID: "animated", Data: json.RawMessage(
+		`{"models":[[{"t":"b_casing"},{"t":"i_visible"},{"t":"b_missing"}]]}`)})
+
+	res := must(compile.Compile(opts))(t)
+	catalog := must(store.OpenCatalog(opts.OutDir))(t)
+	t.Cleanup(func() { check(t, catalog.Close()) })
+	visibleID, hiddenID, ghostID := entityID("i_", visible), entityID("i_", hidden), entityID("i_", ghost)
+	m := must(catalog.Meta())(t)
+	mods := []store.ModSummary{{ModID: "fixture", Items: 1}, {ModID: "gregtech", Fluids: 1}}
+	if res.Counts.Items != 1 || m.Counts.Items != 1 || !slices.Equal(m.Mods, mods) || m.Counts.OreGroups != 1 {
+		t.Fatalf("visible counts: %+v; compile: %+v", m, res)
+	}
+	for _, q := range []string{"", "visible", "隐藏物品"} {
+		page := must(catalog.SearchItems(store.ItemQuery{Q: q, Kind: "item", Lang: "zh_CN"}))(t)
+		if q == "隐藏物品" {
+			if page.Total != 0 {
+				t.Errorf("hidden search hit: %+v", page)
+			}
+		} else if page.Total != 1 || len(page.Items) != 1 || page.Items[0].ID != visibleID || page.Items[0].IconAnim != nil || page.Items[0].HasEffect {
+			t.Errorf("visible search %q: %+v", q, page)
+		}
+	}
+	ore := must(catalog.OreItems("ingotTest", "zh_CN", 1, 10))(t)
+	if ore.Total != 1 || ore.Items[0].ID != visibleID {
+		t.Errorf("visible ore members: %+v", ore)
+	}
+	db := must(sql.Open("sqlite", filepath.Join(res.SnapshotDir, "catalog.db")))(t)
+	defer db.Close()
+	var indexed int
+	check(t, db.QueryRow(`SELECT count(*) FROM search_fts WHERE entity_id IN (?,?)`, hiddenID, ghostID).Scan(&indexed))
+	if indexed != 0 {
+		t.Errorf("%d hidden rows in the FTS index", indexed)
+	}
+
+	checkAnim := func(icon store.Icon, times []int, effect bool) {
+		t.Helper()
+		if icon.IconAtlas == nil || icon.IconX == nil || icon.IconY == nil || icon.HasEffect != effect || icon.IconAnim == nil ||
+			!slices.Equal(icon.IconAnim.FrameTimesMs, times) || len(icon.IconAnim.Frames) != 2 ||
+			icon.IconAnim.Frames[0] != [2]int{*icon.IconX, *icon.IconY} || icon.IconAnim.Frames[0] == icon.IconAnim.Frames[1] {
+			t.Fatalf("animated icon: %+v, frames: %+v", icon, icon.IconAnim)
+		}
+	}
+	item := must(catalog.GetItem(hiddenID, "zh_CN"))(t)
+	if item.ID != hiddenID || item.PlainName != "隐藏物品" || item.Locale != "zh_CN" || len(item.Ores) != 0 || !slices.Equal(item.Tooltip, []string{"Hidden tooltip"}) {
+		t.Fatalf("hidden details: %+v", item)
+	}
+	checkAnim(item.Icon, []int{25, 50}, true)
+	kinds := must(catalog.EntityKinds([]string{hiddenID}))(t)
+	if kinds[hiddenID] != "item" {
+		t.Errorf("hidden entity kind: %v", kinds)
+	}
+	page := must(catalog.CategoryRecipes(assembler, "zh_CN", store.RecipeFilters{}, 1, 10))(t)
+	if page.Total != 1 || page.Recipes[0].Inputs[0].Choices[0].Key != hiddenID || !reflect.DeepEqual(page.Entities[hiddenID], item.ItemSummary) {
+		t.Fatalf("hidden recipe entity: %+v", page)
+	}
+	checkAnim(page.Category.Icon, []int{60, 120}, false)
+	fluid := must(catalog.GetItem(entityID("f_", fluidKey), "zh_CN"))(t)
+	checkAnim(fluid.Icon, []int{60, 120}, false)
+	for _, v := range []any{item, page.Entities[hiddenID], fluid, page.Category} {
+		raw := must(json.Marshal(v))(t)
+		if !bytes.Contains(raw, []byte(`"iconAnim":{"frames":[`)) || bytes.Contains(raw, []byte(`"hasEffect":false`)) {
+			t.Errorf("icon JSON: %s", raw)
+		}
+	}
+	if raw := must(json.Marshal(item))(t); !bytes.Contains(raw, []byte(`"hasEffect":true`)) {
+		t.Errorf("glint JSON: %s", raw)
+	}
+
+	record := must(catalog.GetDomainRecord("structures", "animated", "zh_CN"))(t)
+	var model struct {
+		Models [][]struct {
+			A  []int    `json:"a"`
+			AF [][2]int `json:"af"`
+			AT []int    `json:"at"`
+		}
+	}
+	check(t, json.Unmarshal(record.Data, &model))
+	quads := model.Models[0]
+	first := quads[0]
+	if bytes.Contains(record.Data, []byte(`"t":`)) || len(first.A) != 3 || len(first.AF) != 2 ||
+		first.AF[0] != [2]int{first.A[1], first.A[2]} || first.AF[0] == first.AF[1] || !slices.Equal(first.AT, []int{45, 90}) ||
+		len(quads[1].A) != 3 || quads[1].AF != nil || quads[1].AT != nil || quads[2].A != nil {
+		t.Fatalf("structure atlas data: %s", record.Data)
 	}
 }
 

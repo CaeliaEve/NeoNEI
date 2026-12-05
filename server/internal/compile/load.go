@@ -18,10 +18,11 @@ import (
 )
 
 type loader struct {
-	tx    *sql.Tx
-	stmts map[string]*sql.Stmt
-	keys  map[string]map[string]string
-	icons map[string]position
+	tx         *sql.Tx
+	stmts      map[string]*sql.Stmt
+	keys       map[string]map[string]string
+	icons      map[string]position
+	animations map[string]dump.SpriteAnimation
 }
 
 func (c *loader) exec(query string, args ...any) error {
@@ -153,6 +154,31 @@ func (c *loader) icon(key string) (any, any, any) {
 	return nil, nil, nil
 }
 
+func (c *loader) iconAnim(iconKey string) *store.IconAnim {
+	anim, ok := c.animations[iconKey]
+	base, hasBase := c.icons[iconKey]
+	if !ok || !hasBase || len(anim.Frames) < 2 || len(anim.Frames) != len(anim.FrameTimesMs) {
+		return nil
+	}
+	frames := make([][2]int, len(anim.Frames))
+	for i, key := range anim.Frames {
+		p, ok := c.icons[key]
+		if !ok || p.atlas != base.atlas {
+			return nil
+		}
+		frames[i] = [2]int{p.x, p.y}
+	}
+	return &store.IconAnim{Frames: frames, FrameTimesMs: anim.FrameTimesMs}
+}
+
+func (c *loader) iconAnimJSON(iconKey string) any {
+	if anim := c.iconAnim(iconKey); anim != nil {
+		raw, _ := json.Marshal(anim) // Only integer arrays.
+		return string(raw)
+	}
+	return nil
+}
+
 func (c *loader) item(v dump.Item) error {
 	if v.Key == "" {
 		return errors.New("missing item key")
@@ -160,9 +186,12 @@ func (c *loader) item(v dump.Item) error {
 	id := stableID("i_", v.Key)
 	c.keys["item"][v.Key] = id
 	a, x, y := c.icon(v.IconKey)
-	if err := c.exec(`INSERT OR IGNORE INTO items VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`, id, v.Key, v.Registry, v.Meta,
-		textJSON(v.NBT), v.ModID, v.NEIOrder, v.GroupKey, v.StackLimit, v.Durability, a, x, y); err != nil {
+	if err := c.exec(`INSERT OR IGNORE INTO items VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, id, v.Key, v.Registry, v.Meta,
+		textJSON(v.NBT), v.ModID, v.NEIOrder, v.GroupKey, v.StackLimit, v.Durability, a, x, y, v.Hidden, v.HasEffect, c.iconAnimJSON(v.IconKey)); err != nil {
 		return err
+	}
+	if v.Hidden {
+		return nil
 	}
 	for _, ore := range v.Ores {
 		if err := c.addOre(ore, id); err != nil {
@@ -178,11 +207,11 @@ func (c *loader) fluid(v dump.Fluid) error {
 	id := stableID("f_", v.Key)
 	c.keys["fluid"][v.Key] = id
 	a, x, y := c.icon(v.IconKey)
-	return c.exec(`INSERT OR IGNORE INTO fluids VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`, id, v.Key, v.Registry,
-		textJSON(v.NBT), v.ModID, v.Temperature, v.IsGas, v.Viscosity, v.Luminosity, v.Density, a, x, y)
+	return c.exec(`INSERT OR IGNORE INTO fluids VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, id, v.Key, v.Registry,
+		textJSON(v.NBT), v.ModID, v.Temperature, v.IsGas, v.Viscosity, v.Luminosity, v.Density, a, x, y, c.iconAnimJSON(v.IconKey))
 }
 func (c *loader) addOre(ore, id string) error {
-	return c.exec(`INSERT OR IGNORE INTO ore_dict VALUES (?,?)`, ore, id)
+	return c.exec(`INSERT OR IGNORE INTO ore_dict SELECT ?,id FROM items WHERE id=? AND hidden=0`, ore, id)
 }
 func (c *loader) oreGroup(v dump.OreGroup) error {
 	for _, key := range v.Members {
@@ -227,7 +256,7 @@ func (c *loader) category(v dump.Category) error {
 		return err
 	}
 	a, x, y := c.icon(v.IconKey)
-	return c.exec(`INSERT OR IGNORE INTO categories VALUES (?,?,?,?,?,?,?,?,0)`, v.ID, v.Order, v.Handler, v.Adapter, a, x, y, string(data))
+	return c.exec(`INSERT OR IGNORE INTO categories VALUES (?,?,?,?,?,?,?,?,0,?)`, v.ID, v.Order, v.Handler, v.Adapter, a, x, y, string(data), c.iconAnimJSON(v.IconKey))
 }
 
 func (c *loader) recipe(v dump.Recipe) error {
@@ -363,8 +392,14 @@ func (c *loader) resolveStructureModels(data json.RawMessage) (json.RawMessage, 
 				return nil, err
 			}
 			delete(quad, "t")
+			delete(quad, "af")
+			delete(quad, "at")
 			if p, ok := c.icons[key]; ok {
 				quad["a"] = fmt.Appendf(nil, "[%d,%d,%d]", p.atlas, p.x, p.y)
+				if anim := c.iconAnim(key); anim != nil {
+					quad["af"], _ = json.Marshal(anim.Frames)
+					quad["at"], _ = json.Marshal(anim.FrameTimesMs)
+				}
 			} else {
 				delete(quad, "a")
 			}
@@ -422,7 +457,7 @@ func (c *loader) locale(locale string, v dump.LocaleEntry) error {
 
 func (c *loader) indexSearch() error {
 	rows, err := c.tx.Query(`WITH entities AS (
-  SELECT id, 'item' AS kind, mod_id, registry FROM items
+  SELECT id, 'item' AS kind, mod_id, registry FROM items WHERE hidden=0
   UNION ALL SELECT id, 'fluid', mod_id, registry FROM fluids
  ), ores AS (SELECT item_id, group_concat(ore_name,' ') AS names FROM ore_dict GROUP BY item_id)
  SELECT e.id, e.kind, coalesce(l.locale,''), e.mod_id, coalesce(l.plain_name,e.registry),
@@ -447,7 +482,7 @@ func (c *loader) indexSearch() error {
 
 func (c *loader) metadata(m *dump.Manifest, res *Result) error {
 	counts := &res.Counts
-	if err := c.tx.QueryRow(`SELECT (SELECT count(*) FROM items), (SELECT count(*) FROM fluids),
+	if err := c.tx.QueryRow(`SELECT (SELECT count(*) FROM items WHERE hidden=0), (SELECT count(*) FROM fluids),
   (SELECT count(DISTINCT ore_name) FROM ore_dict), (SELECT count(*) FROM groups),
   (SELECT count(*) FROM categories), (SELECT count(*) FROM recipes), (SELECT count(*) FROM domain_records),
   (SELECT count(*) FROM i18n)`).Scan(&counts.Items, &counts.Fluids, &counts.OreGroups, &counts.Groups,

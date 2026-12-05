@@ -26,6 +26,7 @@
 ├── locales/
 │   └── <locale>.jsonl.gz       # mode = data | locale | all (如 en_US.jsonl.gz / zh_CN.jsonl.gz)
 ├── icons.tar                   # mode = icons | all (无压缩 USTAR，条目名为 <iconKey>.png)
+├── animations.json             # 可选，图标及结构纹理的帧序列
 ├── block_textures.tar          # 可选，结构模型的纹理
 └── diagnostics.jsonl           # 非致命告警与单条跳过记录
 ```
@@ -92,6 +93,7 @@
 - `nbt` 为 `null` 或 `TypedNbt` JSON 对象（`type`: `byte|short|int|long|float|double|byte_array|string|list|compound|int_array`）。
 - `groupKey` 可为 `null` 或空字符串。
 - `durability` 保留有符号 `int32`。
+- `hidden`、`hasEffect` 均为可选布尔值，默认为 `false`。`hidden` 隐藏浏览、搜索及矿物词典中的条目，配方仍可引用；`hasEffect` 表示物品带有附魔光效。
 
 ### 3. `fluids.jsonl.gz`
 ```json
@@ -210,9 +212,15 @@
 - `gt_small_ores` 记录 GregTech 小矿石，`tconstruct_materials` 记录匠魂工具材料。它们沿用上述记录格式，通过 `linkedItems` 关联物品，并使用 `gt_small_ores:<id>`、`tconstruct_materials:<id>` 作为 `en_US` / `zh_CN` 等语言的本地化键。编译后可按名称、拼音或首字母搜索，也可从物品详情的 `domains[]` 查找关联记录。
 - `structures` 的 `id` 可以是 GT ID，也可以是 `sl:some.mod.TileClass` 一类的 StructureLib ID。`data` 的可选顶层字段包括 `controllerFacing`（控制器朝向）、`maxTier`（最高等级）、`channels`（`[{"name": "coil", "min": 0, "max": 3}]`）和 `variants`。
 - `variants` 中每项包含 `tier`、`dimensions`、`totalBlocks`、`controllerPos`、`blockCounts` 和 `voxels`。变体与基础布局共用顶层 `palette` 和 `models`；`voxels` 按 `[x, y, z, paletteIndex]` 四元组存储扁平数组，`models[paletteIndex]` 为对应的方块模型。
-- 编译时保留结构数据，只转换顶层 `models[*][*].t` 纹理键：能在图集中解析时替换为 `a: [atlas, x, y]`，无法解析时去掉 `t` 且不提供 `a`。
+- 编译时保留结构数据，只转换顶层 `models[*][*].t` 纹理键：能在图集中解析时替换为 `a: [atlas, x, y]`，无法解析时去掉 `t` 且不提供 `a`。动画完整时另写 `af: [[x, y], ...]`（同一图集）和 `at: [毫秒, ...]`。
 
 ### 10. `diagnostics.jsonl`
 ```json
 {"stage": "recipes", "severity": "warn", "handler": "...", "index": 0, "code": "...", "message": "..."}
 ```
+
+### 11. `animations.json`（可选）
+```json
+{"i_a1b2c3d4e5f60718":{"frames":["i_a1b2c3d4e5f60718","i_a1b2c3d4e5f60718_f01"],"frameTimesMs":[50,100]}}
+```
+- 键是基础图标或纹理键；`frames` 按播放顺序列出 `icons.tar` 或 `block_textures.tar` 内不含 `.png` 后缀的帧键，可重复。至少两帧，每帧对应一个正整数毫秒时长。最多 64 个不同帧键（含基础键）成组打包到同一张图集；缺帧时只使用基础图。没有此文件的 v1 导出仍可编译。

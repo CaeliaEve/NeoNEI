@@ -32,7 +32,7 @@ func (s *Store) ListOres(q string, page, limit int) (*OrePage, error) {
 }
 
 func (s *Store) OreItems(ore, lang string, page, limit int) (*ItemPage, error) {
-	const from = ` FROM ore_dict o JOIN items i ON i.id=o.item_id WHERE o.ore_name=:ore`
+	const from = ` FROM ore_dict o JOIN items i ON i.id=o.item_id WHERE o.ore_name=:ore AND i.hidden=0`
 	args := []any{sql.Named("ore", ore)}
 	p := new(ItemPage)
 	if err := s.db.QueryRow(`SELECT count(*)`+from, args...).Scan(&p.Total); err != nil {

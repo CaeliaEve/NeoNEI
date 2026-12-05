@@ -21,7 +21,16 @@ type Bucket = {
   key: string; name: string; item?: ItemSummary; voxels: Voxel[]; shown: Voxel[]
   meshes: BlockMesh[]
 }
-type Preview = { update: (display: Display) => void; reset: () => void; dispose: () => void }
+type Preview = { update: (display: Display) => void; setAnimations: (on: boolean) => void; reset: () => void; dispose: () => void }
+type AnimatedQuad = {
+  vertexOffset: number
+  localUvs: [number, number, number, number, number, number, number, number]
+  frames: [number, number][]
+  cum: number[]
+  total: number
+  currentFrame: number
+}
+type AnimatedGroup = { uvAttr: THREE.BufferAttribute; quads: AnimatedQuad[] }
 
 function fallbackColor(key: string) {
   let hash = 2166136261
@@ -41,10 +50,11 @@ function loadAtlas(url: string) {
 
 function quadGeometry(quads: StructureQuad[]) {
   const positions: number[] = [], normals: number[] = [], uvs: number[] = [], colors: number[] = [], indices: number[] = []
+  const animatedQuads: AnimatedQuad[] = []
   let minAlpha = 1, maxAlpha = 0
   // Nudge coplanar GT overlay layers outward along their face normal so screens and hatches never Z-fight.
   const layerCounts = new Map<string, number>()
-  for (const { q, a, c, vc } of quads) {
+  for (const { q, a, af, at, c, vc } of quads) {
     const { indices: triangles, normal } = triangulateStructureQuad(q)
     const cx = Math.round((q[0] + q[5] + q[10] + q[15]) * 250)
     const cy = Math.round((q[1] + q[6] + q[11] + q[16]) * 250)
@@ -55,6 +65,13 @@ function quadGeometry(quads: StructureQuad[]) {
     layerCounts.set(planeKey, layer + 1)
     const nudge = layer * 0.0015
     const first = positions.length / 3
+    const [x, y] = af?.[0] ?? [a?.[1] ?? 0, a?.[2] ?? 0]
+    if (af && at) {
+      let total = 0
+      const cum = at.map(ms => total += ms)
+      animatedQuads.push({ vertexOffset: first, localUvs: [q[3], q[4], q[8], q[9], q[13], q[14], q[18], q[19]],
+        frames: af, cum, total, currentFrame: 0 })
+    }
     const baseColor = unpackStructureColor(c ?? 0xffffffff)
     for (let vertex = 0; vertex < 4; vertex++) {
       const offset = vertex * 5
@@ -65,7 +82,7 @@ function quadGeometry(quads: StructureQuad[]) {
       )
       normals.push(...normal)
       const u = q[offset + 3], v = q[offset + 4]
-      uvs.push(...(a ? structureAtlasUv(a[1], a[2], u, v) : [u, v]))
+      uvs.push(...(a ? structureAtlasUv(x, y, u, v) : [u, v]))
       const color = vc ? unpackStructureColor(vc[vertex]) : baseColor
       colors.push(...color)
       minAlpha = Math.min(minAlpha, color[3])
@@ -83,18 +100,47 @@ function quadGeometry(quads: StructureQuad[]) {
   geometry.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3))
   geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2))
   geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 4))
-  return { geometry, opacity }
+  return { geometry, opacity, animatedQuads }
+}
+
+function updateAnimatedQuads(groups: AnimatedGroup[], now: number) {
+  let changed = false
+  for (const { uvAttr, quads } of groups) {
+    let dirty = false
+    for (const quad of quads) {
+      const phase = Number.isFinite(now) ? ((now % quad.total) + quad.total) % quad.total : 0
+      let nextFrame = 0
+      while (nextFrame + 1 < quad.cum.length && phase >= quad.cum[nextFrame]) nextFrame++
+      if (nextFrame === quad.currentFrame) continue
+      const [x, y] = quad.frames[nextFrame]
+      for (let i = 0; i < 4; i++) {
+        const [u, v] = structureAtlasUv(x, y, quad.localUvs[i * 2], quad.localUvs[i * 2 + 1])
+        uvAttr.setXY(quad.vertexOffset + i, u, v)
+      }
+      quad.currentFrame = nextFrame
+      dirty = true
+    }
+    if (dirty) {
+      uvAttr.needsUpdate = true
+      changed = true
+    }
+  }
+  return changed
 }
 
 function makePreview(host: HTMLDivElement, layout: StructureLayout, entities: Entities, catalogId: string,
   onHover: (hover: Hover | null) => void, onSelect: (ref: string) => void,
   onOpen: (item: ItemSummary) => void, onFailure: () => void): Preview {
   const cleanups: (() => void)[] = []
-  let disposed = false, frame = 0
+  let disposed = false, frame: number | null = null
+  const cancelFrame = () => {
+    if (frame !== null) cancelAnimationFrame(frame)
+    frame = null
+  }
   function dispose() {
     if (disposed) return
     disposed = true
-    cancelAnimationFrame(frame)
+    cancelFrame()
     for (const release of cleanups.reverse()) release()
   }
 
@@ -124,11 +170,35 @@ function makePreview(host: HTMLDivElement, layout: StructureLayout, entities: En
     sun.position.set(4, 8, 5)
     scene.add(sun, new THREE.HemisphereLight(0xf4efff, 0x9b8d85, 1.7))
 
-    const draw = () => {
-      frame = 0
-      try { renderer.render(scene, camera) } catch { onFailure() }
+    const animatedGroups: AnimatedGroup[] = []
+    let animations = false, needsRender = false
+    const syncFrame = () => {
+      if (!disposed && document.visibilityState === 'visible' && (needsRender || animations)) frame ??= requestAnimationFrame(draw)
+      else cancelFrame()
     }
-    const renderSoon = () => { if (!disposed && !frame) frame = requestAnimationFrame(draw) }
+    function draw() {
+      frame = null
+      if (document.visibilityState !== 'visible') return
+      const changed = animations && updateAnimatedQuads(animatedGroups, performance.now())
+      if (needsRender || changed) {
+        needsRender = false
+        try { renderer.render(scene, camera) } catch { onFailure(); return }
+      }
+      syncFrame()
+    }
+    const renderSoon = () => { needsRender = true; syncFrame() }
+    const setAnimations = (on: boolean) => {
+      if (!animatedGroups.length || animations === on) return
+      animations = on
+      if (on) syncFrame()
+      else {
+        cancelFrame()
+        updateAnimatedQuads(animatedGroups, 0)
+        renderSoon()
+      }
+    }
+    document.addEventListener('visibilitychange', syncFrame)
+    cleanups.push(() => document.removeEventListener('visibilitychange', syncFrame))
     const reset = () => {
       const halfAngle = Math.atan(Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) * Math.min(camera.aspect, 1))
       const distance = Math.max(3, radius * 1.14 / Math.sin(halfAngle))
@@ -230,8 +300,13 @@ function makePreview(host: HTMLDivElement, layout: StructureLayout, entities: En
         }
         for (const batch of batches.values()) {
           const [{ p, a }] = batch
-          const { geometry, opacity } = quadGeometry(batch)
+          const { geometry, opacity, animatedQuads } = quadGeometry(batch)
           cleanups.push(() => geometry.dispose())
+          if (animatedQuads.length) {
+            const uvAttr = geometry.getAttribute('uv') as THREE.BufferAttribute
+            uvAttr.setUsage(THREE.DynamicDrawUsage)
+            animatedGroups.push({ uvAttr, quads: animatedQuads })
+          }
           const material = new THREE.MeshLambertMaterial({
             vertexColors: true,
             side: THREE.DoubleSide,
@@ -381,7 +456,7 @@ function makePreview(host: HTMLDivElement, layout: StructureLayout, entities: En
       canvas.removeEventListener('dblclick', open)
       canvas.removeEventListener('webglcontextlost', lost)
     })
-    return { update, reset, dispose }
+    return { update, setAnimations, reset, dispose }
   } catch (error) {
     dispose()
     throw error
@@ -401,7 +476,7 @@ function controllerOffset(voxel: Voxel, layout: StructureLayout, t: Translate) {
 
 export default function Structure3DViewer({ layout, entities, display, tierControl, expanded, onMode, onLayer, onFocusDim,
   onExpand, onSelect, onFailure }: PreviewProps) {
-  const { catalogId, lang, navigate, setHovered } = useCatalog()
+  const { catalogId, lang, navigate, setHovered, animations } = useCatalog()
   const owner = useId()
   const t = useText()
   const host = useRef<HTMLDivElement>(null)
@@ -431,6 +506,7 @@ export default function Structure3DViewer({ layout, entities, display, tierContr
   useEffect(() => {
     try { preview.current?.update({ mode, layer, focusDim, wireframe, selected }) } catch { fail() }
   }, [layout, entities, catalogId, mode, layer, focusDim, wireframe, selected])
+  useEffect(() => { preview.current?.setAnimations(animations) }, [layout, entities, catalogId, animations])
 
   const tooltip = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {

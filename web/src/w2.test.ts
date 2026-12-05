@@ -1,10 +1,11 @@
-import { createElement, type ReactNode } from 'react'
+import { createElement, Fragment, type ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 import App, { updateWorkbenchDrawer } from './App'
 import { api } from './api/client'
-import { adapters, recipeSpecials, voltageTiers, type DomainDetail, type ItemSummary, type RecipeSummary } from './api/types'
+import { adapters, recipeSpecials, voltageTiers, type DomainDetail, type IconAnim, type ItemSummary, type RecipeSummary } from './api/types'
 import { ItemBrowser } from './components/ItemBrowser'
+import { animFrameAt, ItemSprite } from './components/ItemSprite'
 import { changeRecipeTier, parseRecipeFilters, RecipeFilters, resetRecipeFilters } from './components/Ui'
 import { GtSmallOres } from './domains/GtDomains'
 import { TConstructMaterials } from './domains/MagicBioDomains'
@@ -24,7 +25,25 @@ const summary = (id: string, key: string, name: string, kind: ItemSummary['kind'
   iconAtlas: 0, iconX: 64, iconY: 128, groupKey: null,
 })
 
-afterEach(() => vi.unstubAllGlobals())
+const spriteClock = vi.hoisted(() => ({
+  attach: undefined as ((subscribe: Parameters<typeof import('react').useSyncExternalStore>[0]) => void) | undefined,
+  useClientSnapshot: false,
+}))
+vi.mock('react', async importOriginal => {
+  const react = await importOriginal<typeof import('react')>()
+  const useSyncExternalStore: typeof react.useSyncExternalStore = (subscribe, snapshot, serverSnapshot) => {
+    spriteClock.attach?.(subscribe)
+    return react.useSyncExternalStore(subscribe, snapshot, spriteClock.useClientSnapshot ? snapshot : serverSnapshot)
+  }
+  return { ...react, useSyncExternalStore }
+})
+
+afterEach(() => {
+  spriteClock.attach = undefined
+  spriteClock.useClientSnapshot = false
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+})
 
 function renderWorkbench(children: ReactNode, lang = 'en_US', path = '/') {
   const url = new URL(path, 'http://neonei.test')
@@ -39,6 +58,90 @@ function renderWorkbench(children: ReactNode, lang = 'en_US', path = '/') {
   }
   return renderToStaticMarkup(createElement(CatalogProvider, { catalogId: 'test', meta, children }))
 }
+
+describe('atlas effects', () => {
+  const anim: IconAnim = { frames: [[64, 128], [192, 128], [0, 256]], frameTimesMs: [40, 150, 10] }
+  const icon = { iconAtlas: 0, iconX: 64, iconY: 128, iconAnim: anim, hasEffect: true }
+  const sprite = () => createElement(ItemSprite, { icon, catalogId: 'test' })
+  const reducedMotion = (matches: boolean) => vi.stubGlobal('window', { matchMedia: () => ({ matches }) })
+  const storedAnimations = (value: string | null) => vi.stubGlobal('localStorage', {
+    getItem: (key: string) => key === 'neonei.animations' ? value : null,
+  })
+
+  test('uses variable frame durations, clamps short frames and wraps the cycle', () => {
+    for (const [ms, frame] of [[0, 0], [39, 0], [40, 1], [189, 1], [190, 2], [205, 2], [206, 0], [246, 1]]) {
+      expect(animFrameAt(anim, ms)).toBe(anim.frames[frame])
+    }
+    expect(animFrameAt({ frames: [], frameTimesMs: [] }, 0)).toBeNull()
+    expect(animFrameAt({ frames: [[0, 0]], frameTimesMs: [50] }, 100)).toBeNull()
+    expect(animFrameAt({ frames: [[0, 0], [64, 0]], frameTimesMs: [50] }, 100)).toBeNull()
+  })
+
+  test('moves sprite and mask together on one clock and stops when hidden or unsubscribed', () => {
+    const doc = Object.assign(new EventTarget(), { visibilityState: 'visible' })
+    const pending = new Map<number, FrameRequestCallback>()
+    const releases: (() => void)[] = []
+    let nextId = 0
+    const notify = vi.fn()
+    vi.stubGlobal('document', doc)
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
+      pending.set(++nextId, callback)
+      return nextId
+    })
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => pending.delete(id))
+    vi.spyOn(performance, 'now').mockReturnValue(0)
+    // Drive the client subscriptions while using server rendering to inspect the markup.
+    spriteClock.attach = subscribe => releases.push(subscribe(() => notify()))
+    spriteClock.useClientSnapshot = true
+    const advance = (now: number) => {
+      expect(pending.size).toBe(1)
+      const [id, callback] = [...pending][0]
+      pending.delete(id)
+      callback(now)
+    }
+    try {
+      const initial = renderToStaticMarkup(createElement(Fragment, null, sprite(), sprite()))
+      expect(initial).toContain('background-position:-32px -64px')
+      spriteClock.attach = undefined
+      advance(20)
+      expect(notify).not.toHaveBeenCalled()
+      advance(50)
+      expect(notify).toHaveBeenCalledTimes(2)
+      const animated = renderToStaticMarkup(sprite())
+      expect(animated).toContain('background-position:-96px -64px')
+      expect(animated).toMatch(/class="sprite-glint"[^>]+mask-position:-96px -64px/)
+      expect(animated).toContain('mask-size:1024px 1024px')
+
+      storedAnimations('false')
+      const still = renderWorkbench(sprite())
+      expect(still).toContain('background-position:-32px -64px')
+      expect(still).toMatch(/class="sprite-glint"[^>]+mask-position:-32px -64px/)
+      expect(renderToStaticMarkup(createElement(ItemSprite, { icon: { ...icon, hasEffect: false }, catalogId: 'test' })))
+        .not.toContain('sprite-glint')
+
+      doc.visibilityState = 'hidden'
+      doc.dispatchEvent(new Event('visibilitychange'))
+      expect(pending.size).toBe(0)
+      doc.visibilityState = 'visible'
+      doc.dispatchEvent(new Event('visibilitychange'))
+      expect(pending.size).toBe(1)
+      releases.pop()?.()
+      expect(pending.size).toBe(1)
+      releases.pop()?.()
+      expect(pending.size).toBe(0)
+    } finally {
+      for (const release of releases) release()
+    }
+  })
+
+  test('defaults to reduced motion and honors a saved boolean override', () => {
+    reducedMotion(true)
+    storedAnimations('"true"')
+    expect(renderWorkbench(createElement(App))).toContain('aria-pressed="false" title="Toggle texture animations">✦ FX Off')
+    storedAnimations('true')
+    expect(renderWorkbench(createElement(App))).toContain('aria-pressed="true" title="Toggle texture animations">✦ FX On')
+  })
+})
 
 describe('advanced item browser controls', () => {
   test('shows removable ore and exclude chips and locks inline mod and kind overrides', () => {
@@ -311,6 +414,19 @@ describe('multiblock layout', () => {
     expect(parseStructureVoxels({ ...fixture, models: [[opaque]] }).models).toEqual([[opaque], null, null])
   })
 
+  test('keeps animation frames only with a valid atlas tile and matching positive durations', () => {
+    const base: StructureQuad = { a: [1, 64, 128], p: 0, q }
+    const animation = { af: [[64, 128], [1984, 0]], at: [25, 75] }
+    const invalid = [
+      { af: [[64, 128]], at: [25] }, { af: [[64, 128], [1985, 0]] }, { af: [[64, 128], [0, -1]] },
+      { af: [[64, 128], [1.25, 0]] }, { af: [[64, 128], [0, 0, 0]] }, { at: [25] }, { at: [25, 0] },
+      { at: [25, -1] }, { at: [25, Infinity] }, { af: undefined }, { at: undefined },
+    ]
+    const layout = parseStructureVoxels({ ...fixture, models: [[{ ...base, ...animation },
+      ...invalid.map(value => ({ ...base, ...animation, ...value })), { ...base, ...animation, a: undefined }]] })
+    expect(layout.models?.[0]).toEqual([{ ...base, ...animation }, ...invalid.map(() => base), { p: 0, q }])
+  })
+
   test('falls back to cubes for missing, null, empty and unusable models', () => {
     const legacy = parseStructureVoxels(fixture)
     const nullModels = parseStructureVoxels({ ...fixture, models: null })
@@ -445,6 +561,18 @@ describe('adapter readouts and domain links', () => {
       expect(card).toContain('Daily Reset Condition')
       expect(card).not.toMatch(/BqCondition|example\.|QuestID|1329|privateData|1234|NotAConditionName/)
     }
+  })
+
+  test('translates adapter property labels and preserves exported chance text', () => {
+    const binnie = recipe({ adapter: 'binnie', properties: { lossChance: '1.5%', tickChance: '2%', toleranceType: 'temperature', effect: 2 } })
+    const ic2 = recipe({ adapter: 'ic2', properties: { special: 'Keep the container' } })
+    const en = renderWorkbench(createElement(PropertyList, { recipe: binnie }))
+    for (const [label, value] of [['Loss chance', '1.5%'], ['Tick chance', '2%'], ['Tolerance', 'Temperature'], ['Effect', '2']]) {
+      expect(en).toContain(`<dt>${label}</dt><dd>${value}</dd>`)
+    }
+    const zh = renderWorkbench(createElement(PropertyList, { recipe: binnie }), 'zh_CN')
+    for (const label of ['损耗概率', '每刻概率', '耐受类型', '效果']) expect(zh).toContain(`<dt>${label}</dt>`)
+    expect(renderWorkbench(createElement(PropertyList, { recipe: ic2 }), 'zh_CN')).toContain('<dt>特殊</dt><dd>Keep the container</dd>')
   })
 
   test('formats power, coil heat, gravity, furnace, world crafting and machine values', () => {

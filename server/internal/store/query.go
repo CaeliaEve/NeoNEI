@@ -4,7 +4,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"maps"
 	"math"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/CaeliaEve/NeoNEI/server/internal/dump"
@@ -25,11 +28,25 @@ type ModSummary struct {
 	Fluids int    `json:"fluids"`
 }
 
-type Icon struct {
-	IconAtlas *int `json:"iconAtlas"`
-	IconX     *int `json:"iconX"`
-	IconY     *int `json:"iconY"`
+type IconAnim struct {
+	Frames       [][2]int `json:"frames"`
+	FrameTimesMs []int    `json:"frameTimesMs"`
 }
+type Icon struct {
+	IconAtlas *int      `json:"iconAtlas"`
+	IconX     *int      `json:"iconX"`
+	IconY     *int      `json:"iconY"`
+	IconAnim  *IconAnim `json:"iconAnim,omitempty"`
+	HasEffect bool      `json:"hasEffect,omitempty"`
+}
+
+func (v *Icon) decodeAnim(raw []byte) error {
+	if len(raw) == 0 {
+		return nil
+	}
+	return json.Unmarshal(raw, &v.IconAnim)
+}
+
 type ItemSummary struct {
 	ID        string  `json:"id"`
 	Kind      string  `json:"kind"`
@@ -94,7 +111,7 @@ func (s *Store) Meta() (*MetaSummary, error) {
 	m.DiagnosticCount = m.Counts.Diagnostics
 	var err error
 	m.Mods, err = collect(s.db, `SELECT mod_id, sum(items), sum(fluids) FROM (
-  SELECT mod_id, count(*) AS items, 0 AS fluids FROM items GROUP BY mod_id
+  SELECT mod_id, count(*) AS items, 0 AS fluids FROM items WHERE hidden=0 GROUP BY mod_id
   UNION ALL SELECT mod_id, 0, count(*) FROM fluids GROUP BY mod_id
  ) GROUP BY mod_id ORDER BY mod_id`, func(row scanner) (m ModSummary, err error) {
 		err = row.Scan(&m.ModID, &m.Items, &m.Fluids)
@@ -104,17 +121,17 @@ func (s *Store) Meta() (*MetaSummary, error) {
 }
 
 const itemEntities = `SELECT id, 'item' AS kind, item_key AS key, registry, mod_id, group_key,
- icon_atlas, icon_x, icon_y, meta, nbt_json, nei_order, stack_limit, durability,
+ icon_atlas, icon_x, icon_y, icon_anim_json, has_effect, meta, nbt_json, nei_order, stack_limit, durability,
  0 AS temperature, 0 AS is_gas, 0 AS viscosity, 0 AS luminosity, 0 AS density FROM items`
 
 const fluidEntities = `SELECT id, 'fluid' AS kind, fluid_key AS key, registry, mod_id, NULL AS group_key,
- icon_atlas, icon_x, icon_y, 0 AS meta, nbt_json, 0 AS nei_order, 0 AS stack_limit, 0 AS durability,
+ icon_atlas, icon_x, icon_y, icon_anim_json, 0 AS has_effect, 0 AS meta, nbt_json, 0 AS nei_order, 0 AS stack_limit, 0 AS durability,
  temperature, is_gas, viscosity, luminosity, density FROM fluids`
 
 const entities = `(` + itemEntities + ` UNION ALL ` + fluidEntities + `) e`
 
 const entityColumns = `e.id, e.kind, e.key, e.registry, e.mod_id, coalesce(l.name,e.registry),
- coalesce(l.plain_name,e.registry), coalesce(l.locale,''), e.group_key, e.icon_atlas, e.icon_x, e.icon_y`
+ coalesce(l.plain_name,e.registry), coalesce(l.locale,''), e.group_key, e.icon_atlas, e.icon_x, e.icon_y, e.icon_anim_json, e.has_effect`
 
 func localeJoin(kind, id string) string {
 	return ` LEFT JOIN i18n l ON l.entity_kind=` + kind + ` AND l.entity_id=` + id + `
@@ -130,7 +147,7 @@ func (s *Store) SearchItems(q ItemQuery) (*ItemPage, error) {
 	q.Q = strings.TrimSpace(q.Q)
 	var args []any
 	var cte string
-	itemSQL, fluidSQL := itemEntities, fluidEntities
+	itemSQL, fluidSQL := itemEntities+` WHERE hidden=0`, fluidEntities
 	var predicates []string
 	if q.Q != "" {
 		match := searchExpression(q.Q)
@@ -148,7 +165,7 @@ func (s *Store) SearchItems(q ItemQuery) (*ItemPage, error) {
 			kind = q.Kind
 		}
 		args = append(s.localeArgs(q.Lang), sql.Named("match", match), sql.Named("kind", kind))
-		itemSQL += ` WHERE id IN (SELECT entity_id FROM hits WHERE entity_kind='item')`
+		itemSQL += ` AND id IN (SELECT entity_id FROM hits WHERE entity_kind='item')`
 		fluidSQL += ` WHERE id IN (SELECT entity_id FROM hits WHERE entity_kind='fluid')`
 	}
 	entitySQL := itemSQL + ` UNION ALL ` + fluidSQL
@@ -221,21 +238,25 @@ func (s *Store) SearchItems(q ItemQuery) (*ItemPage, error) {
 	return p, err
 }
 
-func itemFields(v *ItemSummary) []any {
-	return []any{&v.ID, &v.Kind, &v.Key, &v.Registry, &v.ModID, &v.Name, &v.PlainName, &v.Locale,
-		&v.GroupKey, &v.IconAtlas, &v.IconX, &v.IconY}
+func (v *ItemSummary) scan(row scanner, more ...any) error {
+	var anim []byte
+	if err := row.Scan(append([]any{&v.ID, &v.Kind, &v.Key, &v.Registry, &v.ModID, &v.Name, &v.PlainName, &v.Locale,
+		&v.GroupKey, &v.IconAtlas, &v.IconX, &v.IconY, &anim, &v.HasEffect}, more...)...); err != nil {
+		return err
+	}
+	return v.decodeAnim(anim)
 }
-func scanItem(row scanner) (v ItemSummary, err error) { err = row.Scan(itemFields(&v)...); return }
+func scanItem(row scanner) (v ItemSummary, err error) { err = v.scan(row); return }
 
 func (s *Store) GetItem(id, lang string) (*ItemDetail, error) {
 	v := new(ItemDetail)
 	var nbt, tooltip []byte
 	args := append(s.localeArgs(lang), sql.Named("id", id))
-	err := s.db.QueryRow(`SELECT `+entityColumns+`, e.meta, e.nbt_json, e.nei_order, e.stack_limit,
+	err := v.scan(s.db.QueryRow(`SELECT `+entityColumns+`, e.meta, e.nbt_json, e.nei_order, e.stack_limit,
   e.durability, e.temperature, e.is_gas, e.viscosity, e.luminosity, e.density, coalesce(l.tooltip_json,'[]')
-  FROM `+entities+localeJoin(`e.kind`, `e.id`)+` WHERE e.id=:id`, args...).Scan(append(itemFields(&v.ItemSummary),
+  FROM `+entities+localeJoin(`e.kind`, `e.id`)+` WHERE e.id=:id`, args...),
 		&v.Meta, &nbt, &v.NEIOrder, &v.StackLimit, &v.Durability, &v.Temperature,
-		&v.IsGas, &v.Viscosity, &v.Luminosity, &v.Density, &tooltip)...)
+		&v.IsGas, &v.Viscosity, &v.Luminosity, &v.Density, &tooltip)
 	if err != nil {
 		return nil, notFound(err)
 	}
@@ -260,21 +281,95 @@ func (s *Store) GetItem(id, lang string) (*ItemDetail, error) {
 	return v, err
 }
 
-// Hydrate uses one query for all references and leaves a displayable entry for
-// raw keys that were not indexed in the dump.
+// Hydrate resolves indexed IDs first, then tries item fallbacks for raw keys.
 func (s *Store) Hydrate(refs map[string]string, lang string) (map[string]ItemSummary, error) {
-	result := make(map[string]ItemSummary, len(refs))
-	ids := make([]string, 0, len(refs))
-	for id, kind := range refs {
-		ids = append(ids, id)
-		result[id] = ItemSummary{ID: id, Key: id, Registry: id, Name: id, PlainName: id, Kind: kind}
-	}
-	found, err := s.hydrateFound(ids, lang)
+	found, err := s.hydrateFound(slices.Collect(maps.Keys(refs)), lang)
 	if err != nil {
 		return nil, err
 	}
+	result := make(map[string]ItemSummary, len(refs))
 	for _, v := range found {
 		result[v.ID] = v
+	}
+	if len(result) == len(refs) {
+		return result, nil
+	}
+
+	bases := make(map[string][]string)
+	for raw, kind := range refs {
+		if _, ok := result[raw]; !ok && kind != "fluid" {
+			if base, _, hasNBT := strings.Cut(raw, "#"); hasNBT {
+				bases[base] = append(bases[base], raw)
+			}
+		}
+	}
+	if len(bases) > 0 {
+		keys, err := json.Marshal(slices.Collect(maps.Keys(bases)))
+		if err != nil {
+			return nil, err
+		}
+		items, err := collect(s.db, `SELECT `+entityColumns+` FROM (`+itemEntities+
+			` WHERE item_key IN (SELECT value FROM json_each(:keys))) e`+localeJoin(`e.kind`, `e.id`),
+			scanItem, append(s.localeArgs(lang), sql.Named("keys", string(keys)))...)
+		if err != nil {
+			return nil, err
+		}
+		for _, item := range items {
+			for _, raw := range bases[item.Key] {
+				result[raw] = item
+			}
+		}
+	}
+
+	type ref struct {
+		raw      string
+		wildcard bool
+	}
+	registries := make(map[string][]ref)
+	for raw, kind := range refs {
+		if _, ok := result[raw]; ok || kind == "fluid" {
+			continue
+		}
+		base, _, _ := strings.Cut(raw, "#")
+		if at := strings.LastIndexByte(base, '@'); at > 0 {
+			meta := base[at+1:]
+			if _, err := strconv.ParseInt(meta, 10, 32); err == nil {
+				registries[base[:at]] = append(registries[base[:at]], ref{raw, meta == "32767"})
+			}
+		}
+	}
+	if len(registries) > 0 {
+		keys, err := json.Marshal(slices.Collect(maps.Keys(registries)))
+		if err != nil {
+			return nil, err
+		}
+		// Rank each registry once. Hidden items are still candidates and count
+		// toward the number of distinct metas.
+		type candidate struct {
+			ItemSummary
+			metas int
+		}
+		items, err := collect(s.db, `WITH requests AS (SELECT value AS registry FROM json_each(:keys))
+ SELECT `+entityColumns+`, (SELECT count(DISTINCT meta) FROM items WHERE registry=r.registry)
+ FROM requests r JOIN (`+itemEntities+`) e ON e.id=(SELECT id FROM items WHERE registry=r.registry
+  ORDER BY hidden, CASE WHEN meta=0 THEN 0 ELSE 1 END, meta, nei_order, id LIMIT 1)`+localeJoin(`e.kind`, `e.id`),
+			func(row scanner) (v candidate, err error) { err = v.scan(row, &v.metas); return },
+			append(s.localeArgs(lang), sql.Named("keys", string(keys)))...)
+		if err != nil {
+			return nil, err
+		}
+		for _, item := range items {
+			for _, ref := range registries[item.Registry] {
+				if ref.wildcard || item.metas == 1 {
+					result[ref.raw] = item.ItemSummary
+				}
+			}
+		}
+	}
+	for raw, kind := range refs {
+		if _, ok := result[raw]; !ok {
+			result[raw] = ItemSummary{ID: raw, Key: raw, Registry: raw, Name: raw, PlainName: raw, Kind: kind}
+		}
 	}
 	return result, nil
 }

@@ -3,8 +3,10 @@ CREATE TABLE items (
     id TEXT PRIMARY KEY, item_key TEXT NOT NULL UNIQUE, registry TEXT NOT NULL,
     meta INTEGER NOT NULL, nbt_json TEXT, mod_id TEXT NOT NULL, nei_order INTEGER NOT NULL,
     group_key TEXT, stack_limit INTEGER NOT NULL, durability INTEGER NOT NULL,
-    icon_atlas INTEGER, icon_x INTEGER, icon_y INTEGER
+    icon_atlas INTEGER, icon_x INTEGER, icon_y INTEGER,
+    hidden INTEGER NOT NULL DEFAULT 0, has_effect INTEGER NOT NULL DEFAULT 0, icon_anim_json TEXT
 );
+CREATE INDEX items_hidden_order ON items (hidden, nei_order);
 CREATE INDEX items_nei_order ON items (nei_order);
 CREATE INDEX items_mod_order ON items (mod_id, nei_order);
 CREATE INDEX items_group_order ON items (group_key, nei_order);
@@ -13,7 +15,7 @@ CREATE TABLE fluids (
     id TEXT PRIMARY KEY, fluid_key TEXT NOT NULL UNIQUE, registry TEXT NOT NULL,
     nbt_json TEXT, mod_id TEXT NOT NULL, temperature INTEGER NOT NULL, is_gas INTEGER NOT NULL,
     viscosity INTEGER NOT NULL, luminosity INTEGER NOT NULL, density INTEGER NOT NULL,
-    icon_atlas INTEGER, icon_x INTEGER, icon_y INTEGER
+    icon_atlas INTEGER, icon_x INTEGER, icon_y INTEGER, icon_anim_json TEXT
 );
 CREATE INDEX fluids_mod ON fluids (mod_id);
 CREATE TABLE i18n (
@@ -38,7 +40,7 @@ CREATE TABLE groups (
 CREATE TABLE categories (
     id TEXT PRIMARY KEY, order_idx INTEGER NOT NULL, handler TEXT NOT NULL, adapter TEXT NOT NULL,
     icon_atlas INTEGER, icon_x INTEGER, icon_y INTEGER, catalysts_json TEXT NOT NULL,
-    recipe_count INTEGER NOT NULL
+    recipe_count INTEGER NOT NULL, icon_anim_json TEXT
 );
 CREATE TABLE recipes (
     id TEXT PRIMARY KEY, category_id TEXT NOT NULL, order_idx INTEGER NOT NULL,

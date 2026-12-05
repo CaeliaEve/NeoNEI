@@ -32,6 +32,8 @@ export type LayerMode = 'all' | 'stack' | 'single'
 type QuadVertex = [x: number, y: number, z: number, u: number, v: number]
 export type StructureQuad = {
   a?: [atlas: number, x: number, y: number]
+  af?: [x: number, y: number][]
+  at?: number[]
   p: 0 | 1
   q: [...QuadVertex, ...QuadVertex, ...QuadVertex, ...QuadVertex]
   c?: number
@@ -63,6 +65,7 @@ const ATLAS_SIDE = 2048
 export const STRUCTURE_TILE_SIDE = 64
 const whole = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 const positive = (value: unknown): value is number => whole(value) && value > 0
+const tileCoord = (value: unknown): value is number => whole(value) && value <= ATLAS_SIDE - STRUCTURE_TILE_SIDE
 const packedColor = (value: unknown): value is number => whole(value) && value <= 0xffffffff
 function point(value: unknown): Point | null {
   const [x, y, z, ...rest] = array(value)
@@ -70,7 +73,7 @@ function point(value: unknown): Point | null {
 }
 
 function parseStructureQuad(value: unknown): StructureQuad | null {
-  const { a, p, q, c, vc } = object(value)
+  const { a, af, at, p, q, c, vc } = object(value)
   if (p !== 0 && p !== 1) return null
   const rawVertices = array(q)
   if (rawVertices.length !== 20) return null
@@ -79,8 +82,16 @@ function parseStructureQuad(value: unknown): StructureQuad | null {
   const quad: StructureQuad = { p, q: vertices as StructureQuad['q'] }
   const atlasRef = array(a)
   const [atlas, x, y] = atlasRef
-  if (atlasRef.length === 3 && whole(atlas) && whole(x) && whole(y)
-    && x <= ATLAS_SIDE - STRUCTURE_TILE_SIDE && y <= ATLAS_SIDE - STRUCTURE_TILE_SIDE) quad.a = [atlas, x, y]
+  if (atlasRef.length === 3 && whole(atlas) && tileCoord(x) && tileCoord(y)) {
+    quad.a = [atlas, x, y]
+    const frames = Array.from(array(af)), times = Array.from(array(at))
+    if (frames.length >= 2 && frames.length === times.length
+      && frames.every((frame): frame is [number, number] => Array.isArray(frame) && frame.length === 2 && tileCoord(frame[0]) && tileCoord(frame[1]))
+      && times.every((ms): ms is number => typeof ms === 'number' && Number.isFinite(ms) && ms > 0)) {
+      quad.af = frames
+      quad.at = times
+    }
+  }
   if (packedColor(c)) quad.c = c
   const vertexColors = array(vc)
   const [c0, c1, c2, c3] = vertexColors

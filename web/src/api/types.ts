@@ -8,7 +8,7 @@ export const recipeSpecials = ['cleanroom', 'low_gravity', 'coil', 'fusion', 'fa
 export type RecipeSpecial = (typeof recipeSpecials)[number]
 export const adapters = [
   'gt5u', 'vanilla_crafting', 'tc4', 'forestry', 'tconstruct', 'enderio', 'botania', 'railcraft', 'bloodmagic',
-  'ae2', 'avaritia', 'witchery', 'buildcraft', 'gendustry', 'vendingmachine', 'lootbags', 'amunra', 'extrautils', 'generic_nei',
+  'ae2', 'avaritia', 'witchery', 'buildcraft', 'gendustry', 'vendingmachine', 'lootbags', 'amunra', 'extrautils', 'binnie', 'ic2', 'generic_nei',
 ] as const
 
 export interface Health { status: 'ok'; catalogId: string }
@@ -24,10 +24,16 @@ export interface Meta {
   }
   diagnosticCount: number
 }
+export interface IconAnim {
+  frames: [number, number][]
+  frameTimesMs: number[]
+}
 export interface Icon {
   iconAtlas: number | null
   iconX: number | null
   iconY: number | null
+  iconAnim?: IconAnim | null
+  hasEffect?: boolean
 }
 export interface ItemSummary extends Icon {
   id: string

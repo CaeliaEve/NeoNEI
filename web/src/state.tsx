@@ -44,12 +44,16 @@ type AppState = Nav & {
   setSlot: Dispatch<SetStateAction<ActiveSlot | null>>
   hovered: HoveredItem | null
   setHovered: Dispatch<SetStateAction<HoveredItem | null>>
+  animations: boolean
+  setAnimations: (on: boolean) => void
   searchOpen: boolean
   setSearchOpen: (open: boolean) => void
 }
 const Catalog = createContext<AppState | null>(null)
+export function useCatalogOptional() { return useContext(Catalog) }
+
 export function useCatalog() {
-  const ctx = useContext(Catalog)
+  const ctx = useCatalogOptional()
   if (!ctx) throw new Error('Catalog context is missing.')
   return ctx
 }
@@ -118,6 +122,15 @@ export function CatalogProvider({ catalogId, meta, children }: { catalogId: stri
   const [slot, setSlot] = useState<ActiveSlot | null>(null)
   const [hovered, setHovered] = useState<HoveredItem | null>(null)
   const [searchOpen, setSearchOpen] = useState(false)
+  const [animations, updateAnimations] = useState(() => {
+    const stored = readStorage<unknown>('animations', null)
+    return typeof stored === 'boolean' ? stored
+      : !(typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches)
+  })
+  const setAnimations = (next: boolean) => {
+    updateAnimations(next)
+    writeStorage('animations', next)
+  }
   const itemId = nav.route.name === 'item' ? nav.route.id : undefined
   const currentItem = recent.find(item => item.id === itemId)
   const visitItem = useCallback((item: SavedItem) => {
@@ -138,6 +151,7 @@ export function CatalogProvider({ catalogId, meta, children }: { catalogId: stri
   useEffect(() => writeStorage('bookmarks', bookmarks), [bookmarks])
   useEffect(() => writeStorage('recent', recent), [recent])
   useEffect(() => { document.documentElement.lang = lang.replace('_', '-') }, [lang])
+  useEffect(() => { document.documentElement.dataset.animations = animations ? 'on' : 'off' }, [animations])
   const onKeyDown = useEffectEvent((event: KeyboardEvent) => {
     if (event.defaultPrevented || event.isComposing || event.repeat) return
     const target = event.target instanceof Element ? event.target : null
@@ -179,7 +193,7 @@ export function CatalogProvider({ catalogId, meta, children }: { catalogId: stri
   return (
     <Catalog.Provider value={{
       ...nav, catalogId, meta, lang, bookmarks, recent, toggleBookmark, visitItem, currentItem, slot, setSlot, hovered, setHovered,
-      searchOpen, setSearchOpen,
+      searchOpen, setSearchOpen, animations, setAnimations,
     }}>
       <LocaleControl.Provider value={{ setLang, locales }}>{children}</LocaleControl.Provider>
     </Catalog.Provider>

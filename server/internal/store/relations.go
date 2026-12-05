@@ -43,14 +43,17 @@ type ItemRecipesPage struct {
 }
 
 const categoryColumns = `c.id, coalesce(l.name,c.id), coalesce(l.plain_name,c.id), coalesce(l.locale,''),
- c.order_idx, c.handler, c.adapter, c.icon_atlas, c.icon_x, c.icon_y, c.catalysts_json, `
+ c.order_idx, c.handler, c.adapter, c.icon_atlas, c.icon_x, c.icon_y, c.icon_anim_json, 0, c.catalysts_json, `
 
 func scanCategory(row scanner) (c CategorySummary, err error) {
-	var catalysts []byte
+	var anim, catalysts []byte
 	err = row.Scan(&c.ID, &c.Name, &c.PlainName, &c.Locale, &c.Order, &c.Handler, &c.Adapter,
-		&c.IconAtlas, &c.IconX, &c.IconY, &catalysts, &c.RecipeCount)
+		&c.IconAtlas, &c.IconX, &c.IconY, &anim, &c.HasEffect, &catalysts, &c.RecipeCount)
 	if err == nil {
 		err = json.Unmarshal(catalysts, &c.Catalysts)
+	}
+	if err == nil {
+		err = c.decodeAnim(anim)
 	}
 	return
 }

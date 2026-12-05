@@ -75,6 +75,7 @@ const propertyLabels: Record<string, TextKey> = {
   worldCrafting: 'worldCrafting', machine: 'machine', itemsPerBag: 'itemsPerBag', rarity: 'rarity', maxWeight: 'maxWeight',
   combineWithTrash: 'combineWithTrash', groupId: 'lootGroupId', groupName: 'lootGroup', trashGroup: 'trashGroup',
   amperage: 'amperage', enabled: 'enabled', specialValue: 'specialValue',
+  lossChance: 'lossChance', tickChance: 'tickChance', toleranceType: 'toleranceType', effect: 'effect', special: 'special',
 }
 const propertyUnits: Record<string, string> = { energyMj: 'MJ', energyRf: 'RF', coil_heat: 'K' }
 const namedValues: Record<string, Record<string, TextKey>> = {
@@ -106,6 +107,7 @@ function propertyText(key: string, value: JsonValue, t: Translate): string {
   }
   if (Array.isArray(value)) return value.map(entry => propertyText('', entry, t)).join(', ')
   if (value && typeof value === 'object') return Object.entries(value).map(([k, v]) => `${k}: ${propertyText('', v, t)}`).join(', ')
+  if (typeof value === 'string' && key === 'toleranceType') return title(value)
   return typeof value === 'string' && key === 'type' ? words(value) : (value ?? '')
 }
 

@@ -45,6 +45,10 @@ func Compile(opts Options) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	animations, err := readAnimations(opts)
+	if err != nil {
+		return nil, err
+	}
 	inputs := []string{icons}
 	blockTextures := filepath.Join(opts.DumpDir, "block_textures.tar")
 	if info, err := os.Stat(blockTextures); err == nil {
@@ -74,12 +78,12 @@ func Compile(opts Options) (*Result, error) {
 		}
 	}()
 
-	positions, atlasCount, err := packAtlases(inputs, filepath.Join(staging, "atlases"))
+	positions, atlasCount, err := packAtlases(inputs, filepath.Join(staging, "atlases"), animations)
 	if err != nil {
 		return nil, fmt.Errorf("pack icons: %w", err)
 	}
 	res.AtlasCount, res.Counts.Icons = atlasCount, len(positions)
-	if err := buildDB(filepath.Join(staging, "catalog.db"), opts, m, res, positions); err != nil {
+	if err := buildDB(filepath.Join(staging, "catalog.db"), opts, m, res, positions, animations); err != nil {
 		return nil, fmt.Errorf("build catalog: %w", err)
 	}
 	if err := os.Rename(staging, res.SnapshotDir); err != nil {
@@ -91,6 +95,45 @@ func Compile(opts Options) (*Result, error) {
 	}
 	cleanup = ""
 	return res, nil
+}
+
+func readAnimations(opts Options) (map[string]dump.SpriteAnimation, error) {
+	animations, err := dump.ReadAnimations(opts.DumpDir)
+	if err != nil || opts.IconsInput == "" {
+		return animations, err
+	}
+	dir := opts.IconsInput
+	iconDir, err := os.Stat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return animations, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !iconDir.IsDir() {
+		dir = filepath.Dir(dir)
+		iconDir, err = os.Stat(dir)
+		if err != nil {
+			return nil, err
+		}
+	}
+	dumpDir, err := os.Stat(opts.DumpDir)
+	if err != nil {
+		return nil, err
+	}
+	if os.SameFile(dumpDir, iconDir) {
+		return animations, nil
+	}
+	extra, err := dump.ReadAnimations(dir)
+	if err != nil {
+		return nil, err
+	}
+	for key, anim := range extra {
+		if _, exists := animations[key]; !exists {
+			animations[key] = anim
+		}
+	}
+	return animations, nil
 }
 
 func reserveSnapshot(root, base string) (id, temp string, err error) {
@@ -143,7 +186,7 @@ func publish(root, id string) (err error) {
 	return os.Rename(temp, current)
 }
 
-func buildDB(path string, opts Options, m *dump.Manifest, res *Result, icons map[string]position) (err error) {
+func buildDB(path string, opts Options, m *dump.Manifest, res *Result, icons map[string]position, animations map[string]dump.SpriteAnimation) (err error) {
 	db, err := store.CreateDB(path)
 	if err != nil {
 		return err
@@ -156,7 +199,7 @@ func buildDB(path string, opts Options, m *dump.Manifest, res *Result, icons map
 	defer tx.Rollback()
 	c := loader{tx: tx, stmts: map[string]*sql.Stmt{}, keys: map[string]map[string]string{
 		"item": {}, "fluid": {}, "category": {}, "domain": {},
-	}, icons: icons}
+	}, icons: icons, animations: animations}
 	if err := c.load(opts, res); err != nil {
 		return err
 	}

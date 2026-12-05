@@ -45,6 +45,12 @@ type Item struct {
 	Durability int32           `json:"durability"`
 	Ores       []string        `json:"ores"`
 	IconKey    string          `json:"iconKey"`
+	Hidden     bool            `json:"hidden,omitempty"`
+	HasEffect  bool            `json:"hasEffect,omitempty"`
+}
+type SpriteAnimation struct {
+	Frames       []string `json:"frames"`
+	FrameTimesMs []int    `json:"frameTimesMs"`
 }
 type Fluid struct {
 	Key         string          `json:"key"`

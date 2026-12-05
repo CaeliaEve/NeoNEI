@@ -1,0 +1,92 @@
+package store
+
+import (
+	"path/filepath"
+	"slices"
+	"testing"
+)
+
+func TestHydrateItemFallbacks(t *testing.T) {
+	db, err := CreateDB(filepath.Join(t.TempDir(), "catalog.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s := &Store{db: db, defaultLocale: "en_US"}
+	const gt, tool, hidden = "gregtech:gt.metaitem.01", "minecraft:iron_sword", "fixture:hidden"
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, v := range []struct {
+		id, key, reg string
+		meta, order  int
+		hidden       bool
+	}{
+		{"i_tool", tool + "@0", tool, 0, 1, false},
+		{"i_tool_tagged", tool + "@0#tagged", tool, 0, 2, false},
+		{"i_hidden", hidden + "@3", hidden, 3, 1, true},
+		{"i_gt_zero", gt + "@0", gt, 0, 1, false},
+		{"i_gt_other", gt + "@5", gt, 5, 1, true},
+		{"i_rank_hidden", "fixture:rank@0", "fixture:rank", 0, 1, true},
+		{"i_rank_later", "fixture:rank@2", "fixture:rank", 2, 10, false},
+		{"i_rank_first", "fixture:rank@2#tagged", "fixture:rank", 2, 5, false},
+		{"i_rank_higher", "fixture:rank@7", "fixture:rank", 7, 1, false},
+		{"i_exact_wild", "fixture:rank@32767", "fixture:rank", 32767, 1, true},
+		{"i_zero", "fixture:zero@0", "fixture:zero", 0, 2, false},
+		{"i_negative", "fixture:zero@-1", "fixture:zero", -1, 1, false},
+	} {
+		exec(`INSERT INTO items (id, item_key, registry, meta, mod_id, nei_order, stack_limit, durability, hidden)
+ VALUES (?, ?, ?, ?, 'test', ?, 64, 0, ?)`, v.id, v.key, v.reg, v.meta, v.order, v.hidden)
+	}
+	exec(`UPDATE items SET icon_atlas=3, icon_x=0, icon_y=64, has_effect=1,
+ icon_anim_json='{"frames":[[0,64],[64,64]],"frameTimesMs":[40,80]}' WHERE id='i_hidden'`)
+	exec(`INSERT INTO i18n (entity_kind, entity_id, locale, name, plain_name, tooltip_json) VALUES
+ ('item','i_hidden','en_US','Hidden','Hidden','[]'), ('item','i_hidden','zh_CN','Localized','Localized','[]')`)
+	exec(`INSERT INTO fluids (id, fluid_key, registry, mod_id, temperature, is_gas, viscosity, luminosity, density)
+ VALUES ('f_water','fluid:water','water','minecraft',300,0,1000,0,1000)`)
+
+	cases := []struct{ raw, kind, want string }{
+		{"i_tool_tagged", "item", "i_tool_tagged"},
+		{"f_water", "fluid", "f_water"},
+		{tool + "@0#untagged", "item", "i_tool"},
+		{tool + "@5", "item", "i_tool"},
+		{tool + "@8#damaged", "item", "i_tool"},
+		{hidden + "@3#tagged", "item", "i_hidden"},
+		{hidden + "@32767", "item", "i_hidden"},
+		{hidden + "@3#fluid", "fluid", hidden + "@3#fluid"},
+		{gt + "@999", "item", gt + "@999"},
+		{gt + "@32767", "item", "i_gt_zero"},
+		{"fixture:rank@32767", "item", "i_rank_first"},
+		{"fixture:rank@32767#tagged", "item", "i_exact_wild"},
+		{"fixture:zero@32767", "item", "i_zero"},
+		{"fixture:absent@1", "item", "fixture:absent@1"},
+	}
+	refs := make(map[string]string, len(cases))
+	for _, tc := range cases {
+		refs[tc.raw] = tc.kind
+	}
+	items, err := s.Hydrate(refs, "zh_CN")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range cases {
+		got := items[tc.raw]
+		if got.ID != tc.want || got.Kind != tc.kind {
+			t.Errorf("%q (%s): got %+v, want ID %q", tc.raw, tc.kind, got, tc.want)
+		}
+		if tc.raw == tc.want && got.ID != "i_tool_tagged" && got.ID != "f_water" && got.Name != tc.raw {
+			t.Errorf("%q should retain its raw display name: %+v", tc.raw, got)
+		}
+	}
+	for _, raw := range []string{hidden + "@3#tagged", hidden + "@32767"} {
+		got := items[raw]
+		if got.Key != hidden+"@3" || got.Locale != "zh_CN" || got.Name != "Localized" || got.IconAtlas == nil || *got.IconAtlas != 3 ||
+			!got.HasEffect || got.IconAnim == nil || !slices.Equal(got.IconAnim.Frames, [][2]int{{0, 64}, {64, 64}}) ||
+			!slices.Equal(got.IconAnim.FrameTimesMs, []int{40, 80}) {
+			t.Errorf("%q lost hidden item metadata: %+v, icon animation %+v", raw, got, got.IconAnim)
+		}
+	}
+}

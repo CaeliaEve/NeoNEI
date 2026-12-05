@@ -1,19 +1,23 @@
 package compile
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"image"
 	"image/png"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/CaeliaEve/NeoNEI/server/internal/dump"
 )
 
 const iconSize, atlasSide = 64, 2048
 const cellsPerSide = atlasSide / iconSize
+const cellsPerSheet = cellsPerSide * cellsPerSide
 
 type position struct{ atlas, x, y int }
 
@@ -22,13 +26,13 @@ type alphaSheet struct{ *image.NRGBA }
 
 func (alphaSheet) Opaque() bool { return false }
 
-func packAtlases(inputs []string, dir string) (map[string]position, int, error) {
+func packAtlases(inputs []string, dir string, animations map[string]dump.SpriteAnimation) (map[string]position, int, error) {
 	if err := os.Mkdir(dir, 0755); err != nil {
 		return nil, 0, err
 	}
 	positions := make(map[string]position)
 	var sheet *image.NRGBA
-	count := 0
+	count, cell := 0, 0
 	flush := func() error {
 		if sheet == nil {
 			return nil
@@ -45,6 +49,7 @@ func packAtlases(inputs []string, dir string) (map[string]position, int, error) 
 			return err
 		}
 		sheet = nil
+		cell = 0
 		count++
 		return nil
 	}
@@ -56,11 +61,12 @@ func packAtlases(inputs []string, dir string) (map[string]position, int, error) 
 		if err != nil {
 			return err
 		}
-		cell := len(positions) % (cellsPerSide * cellsPerSide)
-		if cell == 0 {
+		if cell == cellsPerSheet {
 			if err := flush(); err != nil {
 				return err
 			}
+		}
+		if sheet == nil {
 			sheet = image.NewNRGBA(image.Rect(0, 0, atlasSide, atlasSide))
 		}
 		p := position{count, (cell % cellsPerSide) * iconSize, (cell / cellsPerSide) * iconSize}
@@ -71,12 +77,82 @@ func packAtlases(inputs []string, dir string) (map[string]position, int, error) 
 			}
 		}
 		positions[key] = p
+		cell++
+		return nil
+	}
+
+	// Static icons stream straight into the atlas. Defer only frames so each
+	// animation can reserve consecutive cells on one sheet.
+	frameToBase := make(map[string]string)
+	groupKeys := make(map[string][]string)
+	for _, base := range slices.Sorted(maps.Keys(animations)) {
+		anim := animations[base]
+		if len(anim.Frames) < 2 || len(anim.Frames) != len(anim.FrameTimesMs) {
+			continue
+		}
+		seen := make(map[string]bool)
+		keys := make([]string, 0, min(64, len(anim.Frames)))
+		for _, key := range anim.Frames {
+			if !seen[key] {
+				seen[key] = true
+				keys = append(keys, key)
+			}
+		}
+		if !seen[base] {
+			keys = append(keys, base)
+		}
+		if len(keys) > min(64, cellsPerSheet) || slices.ContainsFunc(keys, func(key string) bool {
+			_, claimed := frameToBase[key]
+			return claimed
+		}) {
+			continue
+		}
+		groupKeys[base] = keys
+		for _, key := range keys {
+			frameToBase[key] = base
+		}
+	}
+	pending := make(map[string]map[string][]byte)
+	visit := func(key string, r io.Reader) error {
+		base, animated := frameToBase[key]
+		if !animated {
+			return addIcon(key, r)
+		}
+		group := pending[base]
+		if group == nil {
+			group = make(map[string][]byte)
+			pending[base] = group
+		}
+		if _, exists := group[key]; exists {
+			return nil
+		}
+		raw, err := io.ReadAll(r)
+		if err != nil {
+			return err
+		}
+		group[key] = raw
 		return nil
 	}
 	for _, input := range inputs {
-		if err := dump.ReadIconsTar(input, addIcon); err != nil {
+		if err := dump.ReadIconsTar(input, visit); err != nil {
 			return positions, count, err
 		}
+	}
+	for _, base := range slices.Sorted(maps.Keys(pending)) {
+		group := pending[base]
+		if sheet != nil && cell+len(group) > cellsPerSheet {
+			if err := flush(); err != nil {
+				return positions, count, err
+			}
+		}
+		for _, key := range groupKeys[base] {
+			if raw, exists := group[key]; exists {
+				if err := addIcon(key, bytes.NewReader(raw)); err != nil {
+					return positions, count, fmt.Errorf("%s.png: %w", key, err)
+				}
+			}
+		}
+		delete(pending, base)
 	}
 	err := flush()
 	return positions, count, err

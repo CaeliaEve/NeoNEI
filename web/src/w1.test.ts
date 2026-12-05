@@ -153,8 +153,8 @@ describe('recipe layout dispatch', () => {
     expect(layout('tc4', { properties: { type: 'crucible' } })).toBe('machine')
   })
   test('supports the remaining adapters as machines, including a Forestry machine with a grid', () => {
-    expect(new Set(adapters).size).toBe(19)
-    expect(adapters).toEqual(expect.arrayContaining(['gendustry', 'vendingmachine', 'lootbags', 'amunra', 'extrautils']))
+    expect(new Set(adapters).size).toBe(21)
+    expect(adapters).toEqual(expect.arrayContaining(['gendustry', 'vendingmachine', 'lootbags', 'amunra', 'extrautils', 'binnie', 'ic2']))
     for (const adapter of adapters.filter(id => !['avaritia', 'vanilla_crafting', 'tc4', 'botania'].includes(id))) {
       expect(layout(adapter, adapter === 'forestry' ? { grid } : {}), adapter).toBe('machine')
     }

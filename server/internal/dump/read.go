@@ -66,6 +66,45 @@ func ReadManifest(dir string) (*Manifest, error) {
 	return &m, nil
 }
 
+func ReadAnimations(dir string) (map[string]SpriteAnimation, error) {
+	if err := CheckPath(dir); err != nil {
+		return nil, err
+	}
+	path := filepath.Join(dir, "animations.json")
+	animations := make(map[string]SpriteAnimation)
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return animations, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var entries map[string]json.RawMessage
+	if err := json.Unmarshal(data, &entries); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	if entries == nil {
+		return nil, fmt.Errorf("%s: expected a JSON object", path)
+	}
+entriesLoop:
+	for key, raw := range entries {
+		var anim SpriteAnimation
+		if !iconName.MatchString(key + ".png") {
+			continue
+		}
+		if err := json.Unmarshal(raw, &anim); err != nil || len(anim.Frames) < 2 || len(anim.Frames) != len(anim.FrameTimesMs) {
+			continue
+		}
+		for i, frame := range anim.Frames {
+			if anim.FrameTimesMs[i] <= 0 || !iconName.MatchString(frame+".png") {
+				continue entriesLoop
+			}
+		}
+		animations[key] = anim
+	}
+	return animations, nil
+}
+
 func StreamItems(dir string, visit func(Item) error) error {
 	return streamAt(dir, "items.jsonl.gz", false, visit)
 }

@@ -78,6 +78,24 @@ select:disabled { opacity: .72; }
   background-repeat: no-repeat;
   image-rendering: pixelated;
 }
+.sprite-glint {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  mix-blend-mode: screen;
+  opacity: 0.72;
+  background: linear-gradient(125deg, transparent 20%, rgba(168, 85, 247, 0.58) 42%, rgba(235, 175, 255, 0.78) 50%, rgba(168, 85, 247, 0.58) 58%, transparent 80%);
+  background-size: 260% 260%;
+  animation: nei-glint 2.6s linear infinite;
+}
+@keyframes nei-glint {
+  from { background-position: 100% 100%; }
+  to { background-position: 0% 0%; }
+}
+:root[data-animations="off"] .sprite-glint { animation: none; background-position: 50% 50%; opacity: 0.4; }
+@media (prefers-reduced-motion: reduce) {
+  :root:not([data-animations="on"]) .sprite-glint { animation: none; background-position: 50% 50%; opacity: 0.4; }
+}
 .sprite-missing {
   display: grid;
   place-items: center;

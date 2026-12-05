@@ -87,7 +87,7 @@ function Workbench({ dark, setDark, catalogId, offline, ready, metaError, retryM
   dark: boolean; setDark: (dark: boolean) => void; catalogId: string; offline: boolean; ready: boolean
   metaError?: string; retryMeta?: () => void
 }) {
-  const { lang, query, route, searchOpen, setSearchOpen, setSlot } = useCatalog()
+  const { lang, query, route, searchOpen, setSearchOpen, setSlot, animations, setAnimations } = useCatalog()
   const t = useText()
   const { setLang, locales } = useLocaleControl()
   const status = offline ? t(catalogId ? 'connectionLost' : 'unavailable')
@@ -153,6 +153,8 @@ function Workbench({ dark, setDark, catalogId, offline, ready, metaError, retryM
         <button className="nei-button theme-button" aria-pressed={dark} onClick={() => setDark(!dark)}>
           <span aria-hidden="true">{dark ? '☀' : '◒'}</span> {t(dark ? 'dark' : 'classic')}
         </button>
+        <button className={`nei-button${animations ? ' selected' : ''}`} aria-pressed={animations}
+          title={t('toggleAnimations')} onClick={() => setAnimations(!animations)}>{t(animations ? 'animationsOn' : 'animationsOff')}</button>
       </div>
     </header>
     <div className="workspace">
