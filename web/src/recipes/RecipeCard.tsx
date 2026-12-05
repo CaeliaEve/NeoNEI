@@ -1,0 +1,53 @@
+import type { CategorySummary, RecipeSummary } from '../api/types'
+import { ItemSlot } from '../components/ItemSlot'
+import { McText } from '../components/McText'
+import { CategoryLabel, Link } from '../components/Ui'
+import { categoryPath } from '../routes'
+import { useText } from '../state'
+import { AltarRecipe } from './AltarRecipe'
+import { GridRecipe } from './GridRecipe'
+import { MachineRecipe } from './MachineRecipe'
+import { properties, refItem, ReturnSlots, type RecipeProps } from './parts'
+
+type Layout = 'grid' | 'machine' | 'altar'
+export function recipeLayout(recipe: Pick<RecipeSummary, 'adapter' | 'category' | 'grid' | 'properties'>, handler = ''): Layout {
+  const { adapter, grid } = recipe
+  const data = properties(recipe)
+  const identity = `${recipe.category} ${handler} ${data.type ?? ''}`.toLowerCase().replaceAll(/[^a-z0-9]+/g, '')
+  if (adapter === 'tc4' && identity.includes('infusion')) return 'altar'
+  if (adapter === 'botania' && ('mana' in data || 'catalyst' in data || /mana|altar|apothecary|brewery/.test(identity))) return 'altar'
+  if (adapter === 'tc4' && /arcane|wand/.test(identity)) return 'grid'
+  if (adapter === 'avaritia' || (grid && adapter !== 'forestry')) return 'grid'
+  return 'machine'
+}
+
+const layouts = { grid: GridRecipe, machine: MachineRecipe, altar: AltarRecipe }
+export function RecipeCard({ category, recipe, entities }: RecipeProps & { category?: CategorySummary }) {
+  const t = useText()
+  const layout = recipeLayout(recipe, category?.handler)
+  const LayoutBody = layouts[layout]
+  const fake = properties(recipe).fake === true
+  return (
+    <article className="recipe-card" data-layout={layout}>
+      <header className="recipe-heading">
+        <h3><Link className="category-title-link" to={categoryPath(recipe.category)}>
+          {category ? <CategoryLabel category={category} count={false} /> : recipe.category}
+        </Link></h3>
+        <div className="recipe-tags">{fake && <span className="fake-tag" title={t('fakeHint')}>{t('fake')}</span>}
+          <span className="adapter-tag">{recipe.adapter}</span>
+        </div>
+      </header>
+      <LayoutBody recipe={recipe} entities={entities} />
+      <ReturnSlots recipe={recipe} entities={entities} />
+      {category?.catalysts?.length ? <div className="recipe-catalysts">
+        <span>{t('machineCatalysts')}</span><div className="recipe-slots">
+          {category.catalysts.map((id, index) => <ItemSlot key={`${id}:${index}`} size={24}
+            stacks={[{ item: refItem(entities, id, 'item'), notes: [t('categoryCatalyst')] }]} />)}
+        </div>
+      </div> : null}
+      {recipe.notes?.length ? <div className="recipe-notes">
+        {recipe.notes.map((line, index) => <p key={index}><McText text={line} /></p>)}
+      </div> : null}
+    </article>
+  )
+}

@@ -1,0 +1,123 @@
+import type { Entities, ItemSummary, JsonValue, Kind, RecipeInput, RecipeSummary } from '../api/types'
+import { ItemSlot, type SlotStack } from '../components/ItemSlot'
+import { formatAmount, formatChance } from '../components/ItemSprite'
+import { McText } from '../components/McText'
+import type { TextKey, Translate } from '../i18n'
+import { useText } from '../state'
+
+export type RecipeProps = { recipe: RecipeSummary; entities: Entities }
+export function properties(recipe: Pick<RecipeSummary, 'properties'>): Record<string, JsonValue> {
+  const data = recipe.properties
+  return data && typeof data === 'object' && !Array.isArray(data) ? data : {}
+}
+
+export function refItem(entities: Entities, key: string, kind: Kind): ItemSummary {
+  return Object.hasOwn(entities, key) ? entities[key] : {
+    id: key, key, kind, name: key, plainName: key, registry: key, modId: '', locale: '',
+    groupKey: null, iconAtlas: null, iconX: null, iconY: null,
+  }
+}
+
+export function InputSlot({ input, entities, size }: { input?: RecipeInput; entities: Entities; size?: number }) {
+  const t = useText()
+  const stacks = (input?.choices ?? []).filter(choice => choice.key).map(choice => {
+    const kind = input!.kind
+    const notes = []
+    if (choice.consume === 'damage') notes.push(t('damage'))
+    if (choice.match && !['exact', 'fluid'].includes(choice.match)) notes.push(t('match', { type: choice.match.replaceAll('_', ' ') }))
+    for (const ret of choice.returns ?? []) notes.push(t('returns', { amount: formatAmount(ret.amount, ret.kind), item: refItem(entities, ret.key, ret.kind).plainName }))
+    return { item: refItem(entities, choice.key, kind), amount: choice.amount, chance: choice.chance,
+      keep: choice.consume === 'keep', notes }
+  })
+  return <ItemSlot stacks={stacks} size={size} />
+}
+
+export function InputSlots({ inputs, entities }: { inputs: RecipeInput[]; entities: Entities }) {
+  return <div className="recipe-slots">{inputs.map(input => <InputSlot key={`${input.kind}:${input.slot}`} input={input} entities={entities} />)}</div>
+}
+
+export function OutputSlots({ recipe, entities }: RecipeProps) {
+  const t = useText()
+  const outputs = (recipe.outputs ?? []).filter(output => output.key).sort((a, b) => a.slot - b.slot)
+  return <div className="recipe-slots" aria-label={t('outputs')}>{outputs.length ? outputs.map(output => {
+    const notes = [
+      output.role && output.role !== 'result' ? t('role', { role: output.role }) : '',
+      output.min !== output.max ? t('range', { range: `${formatAmount(output.min, output.kind)} – ${formatAmount(output.max, output.kind)}` }) : '',
+    ].filter(Boolean)
+    return <ItemSlot key={`${output.kind}:${output.slot}:${output.key}`}
+      stacks={[{ item: refItem(entities, output.key, output.kind), amount: output.amount, chance: output.chance, notes }]} />
+  }) : <span className="muted">{t('noOutput')}</span>}</div>
+}
+
+export function ReturnSlots({ recipe, entities }: RecipeProps) {
+  const t = useText()
+  const returns = new Map<string, SlotStack>()
+  for (const input of recipe.inputs ?? []) for (const choice of input.choices ?? []) for (const ret of choice.returns ?? []) {
+    if (ret.key) returns.set(`${ret.kind}:${ret.key}:${ret.amount}`, {
+      item: refItem(entities, ret.key, ret.kind), amount: ret.amount, notes: [t('returnedHint')],
+    })
+  }
+  if (!returns.size) return null
+  return <div className="recipe-catalysts">
+    <span>{t('returnedItems')}</span><div className="recipe-slots">
+      {Array.from(returns, ([key, stack]) => <ItemSlot key={key} stacks={[stack]} />)}
+    </div>
+  </div>
+}
+
+const propertyLabels: Record<string, TextKey> = {
+  type: 'process', circuit: 'circuit', cleanroom: 'cleanroom', burnTimeTicks: 'burnTime', baseByproductChance: 'baseByproductChance',
+  altarPower: 'altarPower', familiar: 'familiar', ritual: 'ritual', jar: 'jar', jars: 'jars',
+  secondaryOutputs: 'secondaryOutputs', eu: 'energy', mana: 'mana', research: 'research', catalyst: 'catalyst',
+}
+const numbers = new Intl.NumberFormat('en-US', { maximumFractionDigits: 3 })
+export const number = (value: number) => numbers.format(value)
+export const ticks = (value: number, t: Translate) => t('ticks', { ticks: number(value), seconds: number(value / 20) })
+const words = (value: string) => value.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replaceAll('_', ' ')
+
+function propertyText(key: string, value: JsonValue, t: Translate): string {
+  if (typeof value === 'number') {
+    if (key === 'burnTimeTicks') return ticks(value, t)
+    if (key === 'baseByproductChance') return formatChance(value)
+    return number(value)
+  }
+  if (typeof value === 'boolean') return t(key === 'cleanroom' && value ? 'required' : value ? 'yes' : 'no')
+  if (Array.isArray(value)) return value.map(entry => propertyText('', entry, t)).join(', ')
+  if (value && typeof value === 'object') return Object.entries(value).map(([k, v]) => `${k}: ${propertyText('', v, t)}`).join(', ')
+  return typeof value === 'string' && key === 'type' ? words(value) : (value ?? '')
+}
+
+export function PropertyList({ recipe, omit = [] }: { recipe: RecipeSummary; omit?: string[] }) {
+  const t = useText()
+  const entries = Object.entries(properties(recipe)).filter(([key, value]) =>
+    key !== 'fake' && !omit.includes(key) && value !== null && value !== '' && !(Array.isArray(value) && !value.length))
+  if (!entries.length) return null
+  return (
+    <dl className="recipe-properties">{entries.map(([key, value]) => (
+      <div key={key}><dt>{Object.hasOwn(propertyLabels, key) ? t(propertyLabels[key]) : words(key)}</dt>
+        <dd>{key === 'color' && typeof value === 'string' && /^#[\da-f]{6}$/i.test(value) &&
+          <span className="swatch" style={{ backgroundColor: value }} aria-hidden="true" />}
+          <McText text={propertyText(key, value, t)} />
+        </dd>
+      </div>
+    ))}</dl>
+  )
+}
+
+const aspectColors: Record<string, string> = {
+  aer: '#ead45d', aqua: '#72abff', ignis: '#f7804f', terra: '#79b848', ordo: '#e9e8ca', perditio: '#b68abe',
+}
+export function Aspects({ recipe }: { recipe: RecipeSummary }) {
+  const t = useText()
+  const data = properties(recipe).aspects
+  const aspects = data && typeof data === 'object' && !Array.isArray(data)
+    ? Object.entries(data).filter((entry): entry is [string, number] => typeof entry[1] === 'number') : []
+  if (!aspects.length) return null
+  return <div className="recipe-catalysts">
+    <span>{t('aspects')}</span><div className="aspect-list">{aspects.map(([tag, count]) => (
+      <span className="aspect" key={tag}><i style={{ backgroundColor: aspectColors[tag] ?? '#b68abe' }} />{tag} <b>{count}</b></span>
+    ))}</div>
+  </div>
+}
+
+export function RecipeArrow() { return <div className="recipe-arrow" aria-hidden="true" /> }

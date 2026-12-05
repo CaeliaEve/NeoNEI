@@ -1,0 +1,295 @@
+import { useEffect, useEffectEvent, useRef, useState } from 'react'
+import * as THREE from 'three'
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
+import { atlasUrl } from '../api/client'
+import type { Entities } from '../api/types'
+import { McText } from '../components/McText'
+import { useCatalog, useText } from '../state'
+import { isLayerVisible, resolveEntity, type LayerMode, type StructureLayout, type Voxel } from './helpers'
+import type { PreviewProps } from './StructureView'
+
+type Display = { mode: LayerMode; layer: number; wireframe: boolean; selected: string | null }
+type Hover = { name: string; voxel: Voxel; left: number; top: number }
+type Bucket = {
+  key: string; name: string; voxels: Voxel[]; shown: Voxel[]
+  mesh: THREE.InstancedMesh<THREE.BoxGeometry, THREE.MeshLambertMaterial>
+}
+type Preview = { update: (display: Display) => void; reset: () => void; dispose: () => void }
+const tile = 64
+
+function fallbackColor(key: string) {
+  let hash = 2166136261
+  for (let i = 0; i < key.length; i++) hash = Math.imul(hash ^ key.charCodeAt(i), 16777619)
+  return `hsl(${(hash >>> 0) % 360}, 32%, ${45 + (hash >>> 16) % 16}%)`
+}
+
+function loadAtlas(url: string) {
+  return new Promise<HTMLImageElement | null>(resolve => {
+    const image = new Image()
+    image.crossOrigin = 'anonymous'
+    image.onload = () => resolve(image)
+    image.onerror = () => resolve(null)
+    image.src = url
+  })
+}
+
+function makePreview(host: HTMLDivElement, layout: StructureLayout, entities: Entities, catalogId: string,
+  onHover: (hover: Hover | null) => void, onSelect: (ref: string) => void, onFailure: () => void): Preview {
+  const cleanups: (() => void)[] = []
+  let disposed = false, frame = 0
+  function dispose() {
+    if (disposed) return
+    disposed = true
+    cancelAnimationFrame(frame)
+    for (const release of cleanups.reverse()) release()
+  }
+
+  try {
+    const surface = document.createElement('canvas')
+    const context = surface.getContext('webgl2', { alpha: false, antialias: true })
+    if (!context) throw new Error('WebGL2 unavailable')
+    const renderer = new THREE.WebGLRenderer({ canvas: surface, context, alpha: false, antialias: true })
+    const canvas = renderer.domElement
+    canvas.setAttribute('aria-hidden', 'true')
+    cleanups.push(() => {
+      renderer.dispose()
+      renderer.forceContextLoss()
+      canvas.remove()
+    })
+    host.appendChild(canvas)
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))
+    const scene = new THREE.Scene()
+    scene.background = new THREE.Color('#26242d')
+    const maxSize = Math.max(...layout.dimensions)
+    const camera = new THREE.PerspectiveCamera(43, 1, 0.05, Math.max(120, maxSize * 10))
+    const controls = new OrbitControls(camera, canvas)
+    controls.minDistance = 0.25
+    controls.maxDistance = Math.max(20, maxSize * 5)
+    cleanups.push(() => controls.dispose())
+    const center = new THREE.Vector3(...layout.dimensions).addScalar(-1).multiplyScalar(0.5)
+    const radius = new THREE.Vector3(...layout.dimensions).length() / 2
+    const sun = new THREE.DirectionalLight(0xffeddb, 1.5)
+    sun.position.set(4, 8, 5)
+    scene.add(sun, new THREE.HemisphereLight(0xf4efff, 0x9b8d85, 1.7))
+
+    const draw = () => {
+      frame = 0
+      try { renderer.render(scene, camera) } catch { onFailure() }
+    }
+    const renderSoon = () => { if (!disposed && !frame) frame = requestAnimationFrame(draw) }
+    const reset = () => {
+      const halfAngle = Math.atan(Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) * Math.min(camera.aspect, 1))
+      const distance = Math.max(3, radius * 1.14 / Math.sin(halfAngle))
+      const direction = new THREE.Vector3(1, 0.78, 1.25).normalize().multiplyScalar(distance)
+      controls.maxDistance = Math.max(maxSize * 7, distance * 2.5)
+      camera.far = controls.maxDistance + radius * 2 + 10
+      camera.updateProjectionMatrix()
+      camera.position.copy(center).add(direction)
+      controls.target.copy(center)
+      controls.update()
+      renderSoon()
+    }
+    const resize = () => {
+      const width = Math.max(1, host.clientWidth), height = Math.max(1, host.clientHeight)
+      renderer.setSize(width, height, false)
+      camera.aspect = width / height
+      camera.updateProjectionMatrix()
+      renderSoon()
+    }
+    const observer = new ResizeObserver(resize)
+    observer.observe(host)
+    cleanups.push(() => observer.disconnect())
+    controls.addEventListener('change', renderSoon)
+    cleanups.push(() => controls.removeEventListener('change', renderSoon))
+    resize()
+    reset()
+
+    const geometry = new THREE.BoxGeometry(1, 1, 1)
+    const buckets: Bucket[] = []
+    const atlasImages = new Map<number, Promise<HTMLImageElement | null>>()
+    const byPalette = new Map<number, Voxel[]>()
+    cleanups.push(() => geometry.dispose())
+    for (const voxel of layout.voxels) {
+      const group = byPalette.get(voxel.paletteIndex)
+      if (group) group.push(voxel)
+      else byPalette.set(voxel.paletteIndex, [voxel])
+    }
+    for (const [index, voxels] of byPalette) {
+      const ref = layout.palette[index]!
+      const item = resolveEntity(entities, ref)
+      const material = new THREE.MeshLambertMaterial({ color: fallbackColor(ref) })
+      const mesh = new THREE.InstancedMesh(geometry, material, voxels.length)
+      scene.add(mesh)
+      buckets.push({ key: item?.id ?? ref, name: item?.name ?? ref, voxels, shown: [], mesh })
+      cleanups.push(() => { mesh.dispose(); material.map?.dispose(); material.dispose() })
+      if (item?.iconAtlas == null || item.iconX == null || item.iconY == null || item.iconX < 0 || item.iconY < 0) continue
+      const { iconAtlas, iconX, iconY } = item
+      let pending = atlasImages.get(iconAtlas)
+      if (!pending) {
+        pending = loadAtlas(atlasUrl(iconAtlas, catalogId))
+        atlasImages.set(iconAtlas, pending)
+      }
+      void pending.then(image => {
+        if (!image || disposed || iconX + tile > image.naturalWidth || iconY + tile > image.naturalHeight) return
+        const face = document.createElement('canvas')
+        face.width = face.height = tile
+        const crop = face.getContext('2d')
+        if (!crop) return
+        crop.imageSmoothingEnabled = false
+        crop.fillStyle = fallbackColor(ref)
+        crop.fillRect(0, 0, tile, tile)
+        crop.drawImage(image, iconX, iconY, tile, tile, 0, 0, tile, tile)
+        const texture = new THREE.CanvasTexture(face)
+        texture.magFilter = THREE.NearestFilter
+        texture.minFilter = THREE.NearestFilter
+        texture.generateMipmaps = false
+        texture.colorSpace = THREE.SRGBColorSpace
+        material.map = texture
+        material.color.set('#ffffff')
+        material.needsUpdate = true
+        renderSoon()
+      }).catch(() => { /* An unusable tile leaves the deterministic color in place. */ })
+    }
+
+    const controller = layout.controllerPos && new THREE.LineSegments(
+      new THREE.EdgesGeometry(geometry), new THREE.LineBasicMaterial({ color: '#ffdf78', depthTest: false }),
+    )
+    if (controller && layout.controllerPos) {
+      controller.position.set(...layout.controllerPos)
+      controller.scale.setScalar(1.05)
+      controller.renderOrder = 2
+      scene.add(controller)
+      cleanups.push(() => { controller.geometry.dispose(); controller.material.dispose() })
+    }
+
+    const matrix = new THREE.Matrix4()
+    let lastDisplay: Display | undefined
+    const update = (display: Display) => {
+      const sliced = !lastDisplay || lastDisplay.mode !== display.mode || lastDisplay.layer !== display.layer
+      for (const bucket of buckets) {
+        if (sliced) {
+          const shown = bucket.shown = bucket.voxels.filter(voxel => isLayerVisible(voxel.y, display.mode, display.layer))
+          shown.forEach((voxel, i) => bucket.mesh.setMatrixAt(i, matrix.makeTranslation(voxel.x, voxel.y, voxel.z)))
+          bucket.mesh.count = shown.length
+          bucket.mesh.visible = shown.length > 0
+          bucket.mesh.instanceMatrix.needsUpdate = true
+          bucket.mesh.computeBoundingSphere()
+        }
+        const material = bucket.mesh.material
+        material.emissive.set(bucket.key === display.selected ? '#ebad40' : '#000000')
+        material.emissiveIntensity = 0.65
+        material.wireframe = display.wireframe
+      }
+      lastDisplay = display
+      if (controller && layout.controllerPos) controller.visible = isLayerVisible(layout.controllerPos[1], display.mode, display.layer)
+      onHover(null)
+      renderSoon()
+    }
+
+    const byMesh = new Map(buckets.map(bucket => [bucket.mesh as THREE.Object3D, bucket]))
+    const raycaster = new THREE.Raycaster()
+    const pointer = new THREE.Vector2()
+    const pick = (event: PointerEvent) => {
+      const bounds = canvas.getBoundingClientRect()
+      if (!bounds.width || !bounds.height) return null
+      const left = event.clientX - bounds.left, top = event.clientY - bounds.top
+      if (left < 0 || top < 0 || left > bounds.width || top > bounds.height) return null
+      pointer.set(left / bounds.width * 2 - 1, 1 - top / bounds.height * 2)
+      camera.updateMatrixWorld()
+      raycaster.setFromCamera(pointer, camera)
+      const hit = raycaster.intersectObjects(buckets.flatMap(bucket => bucket.mesh.visible ? [bucket.mesh] : []), false)[0]
+      if (!hit || hit.instanceId === undefined) return null
+      const bucket = byMesh.get(hit.object)
+      const voxel = bucket?.shown[hit.instanceId]
+      return bucket && voxel ? { name: bucket.name, voxel, left, top } : null
+    }
+    let pressed: { id: number; x: number; y: number; moved: boolean } | undefined
+    const down = (event: PointerEvent) => {
+      if (event.isPrimary && event.button === 0) pressed = { id: event.pointerId, x: event.clientX, y: event.clientY, moved: false }
+    }
+    const move = (event: PointerEvent) => {
+      if (pressed && Math.hypot(event.clientX - pressed.x, event.clientY - pressed.y) > 5) pressed.moved = true
+      onHover(event.buttons ? null : pick(event))
+    }
+    const up = (event: PointerEvent) => {
+      if (pressed?.id !== event.pointerId) return
+      const clicked = !pressed.moved && Math.hypot(event.clientX - pressed.x, event.clientY - pressed.y) <= 5
+      pressed = undefined
+      const hit = clicked ? pick(event) : null
+      const ref = hit && layout.palette[hit.voxel.paletteIndex]
+      if (ref) onSelect(ref)
+    }
+    const leave = () => onHover(null)
+    const cancel = () => { pressed = undefined; leave() }
+    const lost = (event: Event) => { event.preventDefault(); onFailure() }
+    canvas.addEventListener('pointerdown', down)
+    canvas.addEventListener('pointermove', move)
+    canvas.addEventListener('pointerup', up)
+    canvas.addEventListener('pointercancel', cancel)
+    canvas.addEventListener('pointerleave', leave)
+    canvas.addEventListener('webglcontextlost', lost)
+    cleanups.push(() => {
+      canvas.removeEventListener('pointerdown', down)
+      canvas.removeEventListener('pointermove', move)
+      canvas.removeEventListener('pointerup', up)
+      canvas.removeEventListener('pointercancel', cancel)
+      canvas.removeEventListener('pointerleave', leave)
+      canvas.removeEventListener('webglcontextlost', lost)
+    })
+    return { update, reset, dispose }
+  } catch (error) {
+    dispose()
+    throw error
+  }
+}
+
+export default function Structure3DViewer({ layout, entities, selected, onSelect, onFailure }: PreviewProps) {
+  const { catalogId } = useCatalog()
+  const t = useText()
+  const host = useRef<HTMLDivElement>(null)
+  const preview = useRef<Preview | null>(null)
+  const [mode, setMode] = useState<LayerMode>('all')
+  const [layer, setLayer] = useState(Math.max(0, layout.dimensions[1] - 1))
+  const [wireframe, setWireframe] = useState(false)
+  const [hover, setHover] = useState<Hover | null>(null)
+  const select = useEffectEvent(onSelect)
+  const fail = useEffectEvent(onFailure)
+  useEffect(() => {
+    if (!host.current) return
+    try {
+      const api = makePreview(host.current, layout, entities, catalogId, setHover, select, fail)
+      preview.current = api
+      return () => { preview.current = null; api.dispose() }
+    } catch { fail() }
+  }, [layout, entities, catalogId])
+  useEffect(() => {
+    try { preview.current?.update({ mode, layer, wireframe, selected }) } catch { fail() }
+  }, [layout, entities, catalogId, mode, layer, wireframe, selected])
+
+  const tooltip = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!hover || !tooltip.current || !host.current) return
+    const { offsetWidth, offsetHeight } = tooltip.current
+    tooltip.current.style.left = `${Math.max(4, Math.min(hover.left + 13, host.current.clientWidth - offsetWidth - 4))}px`
+    tooltip.current.style.top = `${Math.max(4, Math.min(hover.top + 13, host.current.clientHeight - offsetHeight - 4))}px`
+  }, [hover])
+  return <>
+    <div className="structure-controls">
+      <label>{t('layers')} <select value={mode} onChange={event => setMode(event.target.value as LayerMode)}>
+        <option value="all">{t('allLayers')}</option><option value="stack">{t('stackLayers')}</option>
+        <option value="single">{t('singleLayer')}</option>
+      </select></label>
+      <label>{t('yLayer')} <input type="range" min={0} max={layout.dimensions[1] - 1} step={1} value={layer}
+        disabled={mode === 'all'} onChange={event => setLayer(Number(event.target.value))} /> <output>{layer}</output></label>
+      <label><input type="checkbox" checked={wireframe} onChange={event => setWireframe(event.target.checked)} />{t('wireframe')}</label>
+      <button type="button" className="nei-button mini" onClick={() => preview.current?.reset()}>{t('resetCamera')}</button>
+    </div>
+    <div className="structure-stage" role="region" aria-label={t('view3d')}>
+      <div ref={host} className="structure-canvas" />
+      {hover && <div ref={tooltip} className="structure-tooltip" role="tooltip">
+        <strong><McText text={hover.name} /></strong><div>({hover.voxel.x}, {hover.voxel.y}, {hover.voxel.z})</div>
+      </div>}
+    </div>
+    <p className="structure-hint">{t('orbitHint')}</p>
+  </>
+}
