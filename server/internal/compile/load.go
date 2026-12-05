@@ -337,7 +337,8 @@ func (c *loader) resolveStructureModels(data json.RawMessage) (json.RawMessage, 
 	if raw := bytes.TrimSpace(data); len(raw) == 0 || raw[0] != '{' {
 		return data, nil
 	}
-	// Keep untouched fields as raw JSON so geometry and other numbers retain their precision.
+	// Tier variants share the top-level palette and models. Rewrite only those models,
+	// keeping other fields and quad values as raw JSON so numbers retain their precision.
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(data, &fields); err != nil {
 		return nil, err

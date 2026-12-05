@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/CaeliaEve/NeoNEI/server/internal/store"
 )
@@ -65,14 +67,65 @@ func (h *catalogAPI) items(w http.ResponseWriter, r *http.Request, q url.Values)
 		h.invalid(w, "sort must be relevance, nei, or empty.")
 		return
 	}
+	positive, exclude, err := parseItemTerms(q)
+	if err != nil {
+		h.invalid(w, err.Error())
+		return
+	}
 	data, err := h.store.SearchItems(store.ItemQuery{
-		Q: q.Get("q"), Lang: q.Get("lang"), Kind: kind, Mod: q.Get("mod"),
+		Q: positive, Exclude: exclude, Lang: q.Get("lang"), Kind: kind, Mod: q.Get("mod"),
 		Ore: q.Get("ore"), Group: q.Get("group"), Sort: sort, Page: p.Page, Limit: p.Limit,
 	})
 	h.writeJSON(w, r, struct {
 		paging
 		*store.ItemPage
 	}{p, data}, err)
+}
+
+func parseItemTerms(q url.Values) (string, []string, error) {
+	const maxTerms, maxRunes = 8, 64
+	var exclude []string
+	add := func(term string) error {
+		if utf8.RuneCountInString(term) > maxRunes {
+			return fmt.Errorf("exclude terms must be at most %d runes each", maxRunes)
+		}
+		term = strings.ToLower(term)
+		if !slices.Contains(exclude, term) {
+			if len(exclude) == maxTerms {
+				return fmt.Errorf("at most %d exclude terms are allowed", maxTerms)
+			}
+			exclude = append(exclude, term)
+		}
+		return nil
+	}
+	for _, value := range q["exclude"] {
+		for _, term := range strings.FieldsFunc(value, func(r rune) bool { return r == ',' || unicode.IsSpace(r) }) {
+			if err := add(term); err != nil {
+				return "", nil, err
+			}
+		}
+	}
+	positive := q.Get("q")
+	if strings.Contains(positive, "-") {
+		tokens := strings.Fields(positive)
+		kept := tokens[:0]
+		for _, token := range tokens {
+			if token[0] == '-' {
+				r, _ := utf8.DecodeRuneInString(token[1:])
+				if unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul) {
+					if err := add(token[1:]); err != nil {
+						return "", nil, err
+					}
+					continue
+				}
+			}
+			kept = append(kept, token)
+		}
+		if len(kept) != len(tokens) {
+			positive = strings.Join(kept, " ")
+		}
+	}
+	return positive, exclude, nil
 }
 
 func (h *catalogAPI) itemRecipes(w http.ResponseWriter, r *http.Request, q url.Values) {
@@ -106,17 +159,19 @@ func (h *catalogAPI) itemRecipes(w http.ResponseWriter, r *http.Request, q url.V
 }
 
 func parseRecipeFilters(q url.Values) (store.RecipeFilters, error) {
-	f := store.RecipeFilters{Adapter: q.Get("adapter"), VoltageTier: q.Get("voltageTier")}
-	// Empty filters mean all. Adapter IDs are extensible, but whitespace is not an ID.
-	if strings.IndexFunc(f.Adapter, unicode.IsSpace) >= 0 {
-		return f, errors.New("adapter must be an ID without whitespace, or empty")
+	f := store.RecipeFilters{
+		Adapter: q.Get("adapter"), VoltageTier: q.Get("voltageTier"),
+		MinVoltageTier: q.Get("minVoltageTier"), MaxVoltageTier: q.Get("maxVoltageTier"),
+		Special: q.Get("special"),
 	}
-	switch f.VoltageTier {
-	case "", "ULV", "LV", "MV", "HV", "EV", "IV", "LuV", "ZPM", "UV", "UHV", "UEV", "UIV", "UMV", "UXV", "MAX":
-		return f, nil
-	default:
-		return f, errors.New("voltageTier must be a GregTech tier (ULV through MAX), or empty")
+	if q.Has("circuit") {
+		circuit, err := strconv.Atoi(q.Get("circuit"))
+		if err != nil {
+			return f, errors.New("circuit must be an integer between 0 and 255")
+		}
+		f.Circuit = &circuit
 	}
+	return f, f.Validate()
 }
 
 func (h *catalogAPI) categoryRecipes(w http.ResponseWriter, r *http.Request, q url.Values) {

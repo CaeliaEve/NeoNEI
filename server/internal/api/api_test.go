@@ -571,6 +571,228 @@ func TestBatch1SearchAndBrowse(t *testing.T) {
 	}
 }
 
+func TestAdvancedItemFilters(t *testing.T) {
+	const (
+		tinyKey    = "test:small_ingot@0"
+		dustKey    = "test:powder@0"
+		crushedKey = "test:crushed9grade@0"
+		antiKey    = "test:anti-matter@0"
+		shirtKey   = "test:t-shirt@0"
+	)
+	f := newFixture(t, func(dir string) {
+		writeLines(t, dir, "items.jsonl.gz",
+			dump.Item{Key: tinyKey, Registry: "test:small_ingot", ModID: "test", NEIOrder: 1, Ores: []string{"ingotTinySteel", `prefix%_steel`}},
+			dump.Item{Key: steelKey, Registry: "gregtech:steel_ingot", ModID: "gregtech", NEIOrder: 2, Ores: []string{`prefix%_\steel`}},
+			dump.Item{Key: plateKey, Registry: "example:steel_plate", ModID: "example", NEIOrder: 3, Ores: []string{"plateSteel", `prefixX_\steel`}},
+			dump.Item{Key: dustKey, Registry: "test:powder", ModID: "test", NEIOrder: 4, Ores: []string{"dustSteel", `prefix%Z\steel`}},
+			dump.Item{Key: crushedKey, Registry: "test:crushed9grade", ModID: "test", NEIOrder: 5},
+			dump.Item{Key: antiKey, Registry: "test:anti-matter", ModID: "test", NEIOrder: 6},
+			dump.Item{Key: shirtKey, Registry: "test:t-shirt", ModID: "test", NEIOrder: 7})
+		writeLines(t, dir, "locales/en_US.jsonl.gz",
+			dump.LocaleEntry{Kind: "item", Key: steelKey, Name: "Steel Ingot"},
+			dump.LocaleEntry{Kind: "item", Key: tinyKey, Name: "Tiny Steel Ingot"},
+			dump.LocaleEntry{Kind: "item", Key: plateKey, Name: "Steel Plate"},
+			dump.LocaleEntry{Kind: "item", Key: dustKey, Name: "Steel Dust"},
+			dump.LocaleEntry{Kind: "item", Key: crushedKey, Name: "Refined Mineral"},
+			dump.LocaleEntry{Kind: "item", Key: antiKey, Name: "Anti-Matter"},
+			dump.LocaleEntry{Kind: "item", Key: shirtKey, Name: "T-Shirt"},
+			dump.LocaleEntry{Kind: "fluid", Key: fluidKey, Name: "Épaisse Steel Solution"})
+		writeLines(t, dir, "locales/zh_CN.jsonl.gz",
+			dump.LocaleEntry{Kind: "item", Key: steelKey, Name: "钢锭"},
+			dump.LocaleEntry{Kind: "item", Key: tinyKey, Name: "微型钢锭"},
+			dump.LocaleEntry{Kind: "fluid", Key: fluidKey, Name: "熔融钢"})
+	})
+	tiny, dust := entityID("i_", tinyKey), entityID("i_", dustKey)
+	crushed, anti, shirt := entityID("i_", crushedKey), entityID("i_", antiKey), entityID("i_", shirtKey)
+	for _, tc := range []struct {
+		name, params string
+		want         []string
+	}{
+		{"exact", "ore=ingotSteel", []string{f.steel}},
+		{"exact case sensitive", "ore=INGOTSTEEL", nil},
+		{"exact literal punctuation", "ore=" + url.QueryEscape(`prefix%_\steel`), []string{f.steel}},
+		{"ore prefix", "ore=InGoT*", []string{tiny, f.steel}},
+		{"ore substring", "ore=*STEEL*&sort=nei", []string{tiny, f.steel, f.plate, dust}},
+		{"ore wildcard escapes", "ore=" + url.QueryEscape(`PREFIX%_\*`), []string{f.steel}},
+		{"all oredicted items", "ore=*", []string{tiny, f.steel, f.plate, dust}},
+		{"no oredicted fluids", "ore=*&kind=fluid", nil},
+		{"exclude with ore only", "ore=ingot*&exclude=TiNy", []string{f.steel}},
+		{"ranked FTS with ore", "q=steel&ore=ingot*&sort=relevance", []string{f.steel, tiny}},
+		{"NEI FTS with ore", "q=steel&ore=ingot*&sort=nei", []string{tiny, f.steel}},
+		{"inline excludes with relevance", "q=steel+-tiny+-dust&sort=relevance", []string{f.steel, f.plate, f.fluid}},
+		{"inline registry exclusion without FTS", "q=-crushed", []string{tiny, f.steel, f.plate, dust, anti, shirt, f.fluid}},
+		{"digit after hyphen", "q=-9grade&kind=item", []string{tiny, f.steel, f.plate, dust, anti, shirt}},
+		{"hyphenated query", "q=anti-matter+-dust", []string{anti}},
+		{"second hyphenated query", "q=t-shirt", []string{shirt}},
+		{"hyphen before a symbol is positive", "q=steel+-%2Atiny", []string{tiny}},
+		{"CJK inline", "q=" + url.QueryEscape("steel -微型"), []string{dust, f.steel, f.plate, f.fluid}},
+		{"pinyin in another locale", "q=steel&lang=en_US&sort=nei&exclude=WEIXING", []string{f.steel, f.plate, dust, f.fluid}},
+		{"pinyin initials in another locale", "q=steel&lang=en_US&sort=nei&exclude=WXGD", []string{f.steel, f.plate, dust, f.fluid}},
+		{"unicode case in fluid translation", "q=steel&kind=fluid&lang=en_US&exclude=" + url.QueryEscape("épaisse"), nil},
+		{"fluid registry", "q=steel&exclude=MOLTEN.&kind=fluid", nil},
+		{"repeatable mixed separators", "q=steel+-TINY&exclude=tiny,dust&exclude=" + url.QueryEscape("MOLTEN.　plate"), []string{f.steel}},
+		{"literal exclusion punctuation", "q=steel&ore=ingot*&exclude=%25", []string{f.steel, tiny}},
+		{"eight unique terms, including 64 runes", "q=anti-matter+-x6+-x7+-x8+-X2&exclude=x2,x3,x4,x5," + url.QueryEscape(strings.Repeat("钢", 64)), []string{anti}},
+		{"empty exclusion values", "q=Refined&exclude=&exclude=,+,", []string{crushed}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := getJSON[itemPage](t, f, itemsPath+"?"+tc.params)
+			var ids []string
+			for _, item := range got.Items {
+				ids = append(ids, item.ID)
+			}
+			if got.Total != len(tc.want) || got.Items == nil || !slices.Equal(ids, tc.want) {
+				t.Fatalf("total %d, IDs %v; want %v", got.Total, ids, tc.want)
+			}
+		})
+	}
+	// Tiny is first in NEI order. It must be removed before LIMIT/OFFSET, even without FTS.
+	for _, params := range []string{"ore=*", "q=steel"} {
+		got := getJSON[itemPage](t, f, itemsPath+"?"+params+"&exclude=tiny&sort=nei&page=2&limit=1&kind=item")
+		if got.Total != 3 || got.Page != 2 || got.Limit != 1 || len(got.Items) != 1 || got.Items[0].ID != f.plate {
+			t.Fatalf("%s: filtered page %+v", params, got)
+		}
+	}
+	for _, params := range []string{
+		"exclude=a,b,c,d,e,f,g,h,i",
+		"exclude=a,b,c,d&exclude=e,f,g,h&q=-i",
+		"exclude=" + url.QueryEscape(strings.Repeat("钢", 65)),
+		"q=" + url.QueryEscape("steel -"+strings.Repeat("钢", 65)),
+	} {
+		f.expectError(t, http.MethodGet, itemsPath+"?"+params, http.StatusBadRequest, "invalid_query")
+	}
+}
+
+func TestAdvancedRecipeFilters(t *testing.T) {
+	f := newFixture(t, func(dir string) {
+		var recipes []dump.Recipe
+		for _, row := range []struct {
+			order                      int
+			category, tier, properties string
+		}{
+			{1, assembler, "ULV", `{"circuit":0,"cleanroom":true}`},
+			{2, assembler, "LV", `{"circuit":7,"specialValue":-200,"fake":true}`},
+			{3, assembler, "MV", `{"circuit":7,"low_gravity":true,"coil_heat":1800,"fake":false}`},
+			{4, assembler, "HV", `{"circuit":255,"specialValue":-100,"fusion_threshold":160000000}`},
+			{5, assembler, "LuV", `{"circuit":"255","cleanroom":false,"low_gravity":false,"coil_heat":0,"fusion_threshold":-1}`},
+			{6, assembler, "MAX", ""},
+			{7, assembler, "", `{"circuit":7}`},
+			{11, "crafting", "LV", `{"circuit":7,"cleanroom":true,"coil_heat":200}`},
+			{12, "crafting", "HV", `{"circuit":7,"cleanroom":true,"fake":1}`},
+			{13, "crafting", "", ""},
+		} {
+			recipe := dump.Recipe{Category: row.category, Order: row.order, Adapter: "gt5u",
+				Inputs:  []dump.RecipeInput{{Kind: "item", Choices: []dump.RecipeChoice{{Key: steelKey}}}},
+				Outputs: []dump.RecipeOutput{{Kind: "item", Key: plateKey}}}
+			if row.properties != "" {
+				recipe.Properties = json.RawMessage(row.properties)
+			}
+			if row.tier != "" {
+				recipe.VoltageTier = &row.tier
+			} else {
+				recipe.Adapter = "vanilla_crafting"
+			}
+			if row.order == 1 || row.order == 6 {
+				recipe.Outputs = append(recipe.Outputs, dump.RecipeOutput{Kind: "item", Key: steelKey})
+			}
+			if row.order == 6 {
+				recipe.Inputs = nil
+			}
+			recipes = append(recipes, recipe)
+		}
+		writeLines(t, dir, "recipes.jsonl.gz", recipes...)
+	})
+	itemPath := itemsPath + "/" + f.steel + "/recipes"
+	categoryPath := "/api/v1/categories/" + assembler + "/recipes"
+	orders := func(recipes []store.RecipeSummary) []int {
+		var out []int
+		for _, recipe := range recipes {
+			out = append(out, recipe.Order)
+		}
+		return out
+	}
+	type categoryPage struct {
+		paging
+		store.CategoryRecipesPage
+	}
+	for _, tc := range []struct {
+		params string
+		want   []int
+	}{
+		{"minVoltageTier=&maxVoltageTier=&special=", []int{1, 2, 3, 4, 5, 6, 7, 11, 12, 13}},
+		{"minVoltageTier=MV", []int{3, 4, 5, 6, 12}},
+		{"maxVoltageTier=LV", []int{1, 2, 11}},
+		{"minVoltageTier=ULV&maxVoltageTier=MAX", []int{1, 2, 3, 4, 5, 6, 11, 12}},
+		{"minVoltageTier=IV&maxVoltageTier=LuV", []int{5}},
+		{"minVoltageTier=LV&maxVoltageTier=HV", []int{2, 3, 4, 11, 12}},
+		{"minVoltageTier=LV&maxVoltageTier=LV", []int{2, 11}},
+		{"minVoltageTier=LV&maxVoltageTier=HV&voltageTier=HV", []int{4, 12}},
+		{"minVoltageTier=LV&maxVoltageTier=HV&voltageTier=LuV", nil},
+		{"circuit=0", []int{1}},
+		{"circuit=7", []int{2, 3, 7, 11, 12}},
+		{"circuit=255", []int{4}},
+		{"special=cleanroom", []int{1, 2, 11, 12}},
+		{"special=low_gravity", []int{3, 4}},
+		{"special=coil", []int{3, 11}},
+		{"special=fusion", []int{4}},
+		{"special=fake", []int{2, 12}},
+		{"special=real", []int{1, 3, 4, 5, 6, 7, 11, 13}},
+		{"adapter=gt5u&minVoltageTier=LV&maxVoltageTier=HV&circuit=7&special=cleanroom", []int{2, 11, 12}},
+	} {
+		t.Run(tc.params, func(t *testing.T) {
+			got := getJSON[recipesPage](t, f, itemPath+"?"+tc.params)
+			if got.Total != len(tc.want) || got.Recipes == nil || !slices.Equal(orders(got.Recipes), tc.want) {
+				t.Fatalf("item recipes: total %d, orders %v; want %v", got.Total, orders(got.Recipes), tc.want)
+			}
+			var assemblerOrders []int
+			for _, order := range tc.want {
+				if order < 10 {
+					assemblerOrders = append(assemblerOrders, order)
+				}
+			}
+			wantFacets := map[string]int{}
+			if n := len(assemblerOrders); n > 0 {
+				wantFacets[assembler] = n
+			}
+			if n := len(tc.want) - len(assemblerOrders); n > 0 {
+				wantFacets["crafting"] = n
+			}
+			if len(got.Categories) != len(wantFacets) {
+				t.Fatalf("item facets: %+v; want %v", got.Categories, wantFacets)
+			}
+			for _, category := range got.Categories {
+				if wantFacets[category.ID] != category.RecipeCount || category.RecipeCount == 0 {
+					t.Fatalf("item facets: %+v; want %v", got.Categories, wantFacets)
+				}
+				delete(wantFacets, category.ID)
+			}
+			cat := getJSON[categoryPage](t, f, categoryPath+"?"+tc.params)
+			if cat.Total != len(assemblerOrders) || cat.Recipes == nil || !slices.Equal(orders(cat.Recipes), assemblerOrders) || cat.Category.RecipeCount != 7 {
+				t.Fatalf("category recipes: total %d, orders %v, category count %d; want orders %v and category count 7", cat.Total, orders(cat.Recipes), cat.Category.RecipeCount, assemblerOrders)
+			}
+		})
+	}
+	got := getJSON[recipesPage](t, f, itemPath+"?direction=use&category=crafting&adapter=gt5u&minVoltageTier=ULV&maxVoltageTier=HV&circuit=7&special=cleanroom&page=2&limit=1")
+	if got.Total != 2 || got.Page != 2 || got.Limit != 1 || !slices.Equal(orders(got.Recipes), []int{12}) ||
+		len(got.Categories) != 2 || got.Categories[0].ID != assembler || got.Categories[0].RecipeCount != 1 ||
+		got.Categories[1].ID != "crafting" || got.Categories[1].RecipeCount != 2 {
+		t.Fatalf("item filtered page and cross-category facets: %+v", got)
+	}
+	cat := getJSON[categoryPage](t, f, categoryPath+"?circuit=7&page=2&limit=1")
+	if cat.Total != 3 || cat.Page != 2 || cat.Limit != 1 || !slices.Equal(orders(cat.Recipes), []int{3}) {
+		t.Fatalf("category filtered page: %+v", cat)
+	}
+	for _, path := range []string{itemPath, categoryPath} {
+		for _, params := range []string{
+			"minVoltageTier=lv", "maxVoltageTier=LUV", "minVoltageTier=ULV&maxVoltageTier=unknown", "minVoltageTier=LuV&maxVoltageTier=IV",
+			"circuit=", "circuit=-1", "circuit=256", "circuit=1.5", "circuit=NaN", "circuit=99999999999999999999",
+			"special=cleanroom,coil", "special=LOW_GRAVITY", "special=unknown",
+		} {
+			f.expectError(t, http.MethodGet, path+"?"+params, http.StatusBadRequest, "invalid_query")
+		}
+	}
+}
+
 func TestBatch1PlanHTTP(t *testing.T) {
 	const planPath = "/api/v1/plan"
 	const circuit = "gregtech:gt.integrated_circuit@1"

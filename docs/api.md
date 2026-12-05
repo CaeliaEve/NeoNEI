@@ -10,12 +10,12 @@ The default base URL is `http://127.0.0.1:3002`. All routes are read-only. Use t
 | --- | --- | --- |
 | `/api/v1/health` | — | `{status: "ok", catalogId}` |
 | `/api/v1/meta` | — | Catalog ID, environment, default and available locales, mod counts, catalog counts, and diagnostic count |
-| `/api/v1/items` | `q`, `lang`, `kind`, `mod`, `ore`, `group`, `sort`, `page`, `limit` | `{total, page, limit, items}` |
+| `/api/v1/items` | `q`, `lang`, `kind`, `mod`, `ore`, `exclude`, `group`, `sort`, `page`, `limit` | `{total, page, limit, items}` |
 | `/api/v1/items/{id}` | `lang` | Item or fluid detail, including `recipeSummary: {produceCount, useCount}`, locale, tooltip, ores, linked domains, and icon coordinates when available |
-| `/api/v1/items/{id}/recipes` | `direction`, `category`, `adapter`, `voltageTier`, `lang`, `page`, `limit` | `{categories, total, page, limit, recipes, entities}` |
+| `/api/v1/items/{id}/recipes` | `direction`, `category`, `adapter`, `voltageTier`, `minVoltageTier`, `maxVoltageTier`, `circuit`, `special`, `lang`, `page`, `limit` | `{categories, total, page, limit, recipes, entities}` |
 | `/api/v1/recipes/{id}` | `lang` | Recipe detail with its category and referenced entities |
 | `/api/v1/categories` | `lang` | `{categories}` |
-| `/api/v1/categories/{id}/recipes` | `adapter`, `voltageTier`, `lang`, `page`, `limit` | `{category, total, page, limit, recipes, entities}` |
+| `/api/v1/categories/{id}/recipes` | `adapter`, `voltageTier`, `minVoltageTier`, `maxVoltageTier`, `circuit`, `special`, `lang`, `page`, `limit` | `{category, total, page, limit, recipes, entities}` |
 | `/api/v1/search` | `q` (required), `lang`, `limit` | `{query, limit, items: {total, items}, fluids: {total, items}, categories: {total, categories}, domains: {total, records}}` |
 | `/api/v1/ores` | `q`, `page`, `limit` | `{page, limit, total, ores: [{ore, count}]}` |
 | `/api/v1/ores/{ore}` | `lang`, `page`, `limit` | `{ore, page, limit, total, items}` |
@@ -27,23 +27,43 @@ The default base URL is `http://127.0.0.1:3002`. All routes are read-only. Use t
 | `/assets/atlases/{file}` | — | PNG atlas. Filename must be `atlas-` followed by at least three digits and `.png`, for example `atlas-000.png`. |
 
 - `lang` is a locale such as `en_US` or `zh_CN`. Localized fields fall back to the catalog default, then another available translation, then a name from the dump, registry name, or ID. Domain summaries (also returned in item detail and global search) contain `domain`, `id`, `name`, `plainName` (without Minecraft formatting codes in localized names), `locale`, `tooltip`, and `searchText`. With no translation, both names equal the original dump name, `locale` is `""`, and `tooltip` is `[]`. The domain `data` payload comes from the data export.
-- Item `q` matches names (including Chinese and pinyin), registry keys, and ore names. `kind` is `all` (default), `item`, or `fluid`; `mod`, `ore`, and `group` are exact filters.
-- Item `sort` accepts `relevance`, `nei`, or empty (automatic). Searches default to `relevance`: exact display names, exact pinyin or initials, name/pinyin prefixes, then other matches; ties use shorter names, items before fluids, NEI order, then ID. `sort=nei` uses items before fluids, NEI order, then ID. Without a nonblank `q`, all sort choices use NEI order. Other values return `400 invalid_query`.
+- Item `q` matches names (including Chinese and pinyin), registry keys, and ore names. `kind` is `all` (default), `item`, or `fluid`; `mod` and `group` are exact filters.
+- `ore=ingotSteel` matches the exact, case-sensitive ore dictionary name. With `*`, the pattern is case-insensitive: `ore=ingot*` matches an ore name starting with `ingot`, `ore=*steel*` matches one containing `steel`, and `ore=*` matches any item with at least one ore entry. `%`, `_`, and `\` are literal characters. The `/api/v1/ores/{ore}` route still takes an exact name.
+- On `/api/v1/items`, repeat `exclude` or separate terms with commas or whitespace (`exclude=tiny,dust&exclude=crushed`). You can also put exclusions in `q`: `steel -tiny -dust` searches for `steel` and excludes `tiny` and `dust`. An inline exclusion must start a whitespace-delimited token with `-` immediately followed by a letter, digit, or CJK character; `anti-matter` and `t-shirt` are positive search text. Terms match literal substrings, ignoring case, in the registry name or any translation’s plain name, pinyin, or pinyin initials. Exclusions also work without positive text (`q=-crushed`) and apply before counting and paging. Both forms together allow up to 8 distinct terms, each up to 64 runes. Exceeding either limit returns `400 invalid_query`.
+- Item `sort` accepts `relevance`, `nei`, or empty (automatic). Searches default to `relevance`: exact display names, exact pinyin or initials, name/pinyin prefixes, then other matches; ties use shorter names, items before fluids, NEI order, then ID. `sort=nei` uses items before fluids, NEI order, then ID. Without positive search text, all sort choices use NEI order. Other values return `400 invalid_query`.
 - Item `recipeSummary` counts distinct recipes that produce or use the entity, across all categories and adapters. Returned containers count as produced items; repeated slots/choices do not inflate counts. A recipe can count once in each direction. Items with no recipes have two zero counts.
-- Recipe `direction` is `produce`, `use`, or empty for both. `category` filters item recipes by category ID. `adapter` is an exact, case-sensitive ID (for example `gt5u`, `tc4`, `witchery`, or `generic_nei`); empty means all, unknown IDs yield no matches, and whitespace is invalid. `voltageTier` is empty for all or one of `ULV`, `LV`, `MV`, `HV`, `EV`, `IV`, `LuV`, `ZPM`, `UV`, `UHV`, `UEV`, `UIV`, `UMV`, `UXV`, `MAX` (case-sensitive). A tier filter excludes recipes with no voltage tier. Filters combine with AND; invalid tiers return `400 invalid_query`.
-- Item recipe category counts include the direction, adapter, and tier filters before applying `category`. Results contain each recipe once even when it both produces and uses the item. Category recipe responses contain the localized `category` (whose `recipeCount` is the unfiltered category count), filtered `total`, and recipes ordered by export order then recipe ID. Unknown categories return `404 not_found`; known empty categories return an empty list. `entities` maps recipe and catalyst reference IDs to localized item or fluid summaries.
+- Recipe `direction` is `produce`, `use`, or empty for both. `category` filters item recipes by category ID. `adapter` is an exact, case-sensitive ID (for example `gt5u`, `tc4`, `witchery`, or `generic_nei`); empty means all, unknown IDs yield no matches, and whitespace is invalid.
+- Both recipe list routes take exact `voltageTier` and inclusive `minVoltageTier` and `maxVoltageTier` filters. The ordered, case-sensitive GregTech tiers are `ULV`, `LV`, `MV`, `HV`, `EV`, `IV`, `LuV`, `ZPM`, `UV`, `UHV`, `UEV`, `UIV`, `UMV`, `UXV`, `MAX`. Empty tier parameters add no constraint. If an exact tier is also given, it must be in the range to match. Any tier filter excludes recipes with no voltage tier. Invalid tier names or a reversed range return `400 invalid_query`.
+- `circuit` matches the numeric `properties.circuit` value exactly and must be an integer from `0` to `255` when supplied. `special` accepts one of the values below; empty means all. Invalid values return `400 invalid_query`. All recipe filters combine with AND.
+- Item recipe category counts include all filters except `category`. Results contain each recipe once even when it both produces and uses the item. Category recipe responses contain the localized `category` (whose `recipeCount` is the unfiltered category count), filtered `total`, and recipes ordered by export order then recipe ID. Unknown categories return `404 not_found`; known empty categories return an empty list. `entities` maps recipe and catalyst reference IDs to localized item or fluid summaries.
 - Domain `q` matches a substring of the name, ID, search text, or any translation’s plain name, pinyin, initials, or tooltip. For example, `电力高炉`, `dianligaolu`, `dlgl`, `Electric Blast Furnace`, and `1000` can all find the same structure. Matching ignores ASCII case and treats `%` and `_` literally. `lang` chooses the displayed translation, and `item` filters by a linked entity ID. `/api/v1/domains` returns `{"domains": []}` when there are no domain records.
-- Global search uses the item search behavior for items and fluids. Categories match ID, plain name, pinyin, and initials; domain matches span all domains. Each group reports its own `total` and returns up to `limit` results. The default is `8` per group, with a range of `1..25`; a missing or blank `q` returns `400 invalid_query`.
+- Global search uses the same positive text matching for items and fluids. Categories match ID, plain name, pinyin, and initials; domain matches span all domains. Each group reports its own `total` and returns up to `limit` results. The default is `8` per group, with a range of `1..25`; a missing or blank `q` returns `400 invalid_query`.
 - Ore names sort ascending and match `q` by a case-insensitive substring. NEI groups sort by export order then key; `q` matches the group key or the representative’s localized plain name, pinyin, or initials. A representative is an item summary or `null`. Both detail routes page members by NEI order then item ID. An ore with no catalog members or an unknown group returns `404 not_found`; a known empty group returns an empty `items` array.
 - `page` defaults to `1` and must be a positive integer. The default `limit` is `60` for items, ores, and groups (range `1..200`), `20` for recipes (range `1..100`), and `40` for domain records (range `1..100`). `total` counts matches before pagination.
+
+| Recipe `special` | Matches when |
+| --- | --- |
+| `cleanroom` | `properties.cleanroom` is true or `properties.specialValue` is `-200`. |
+| `low_gravity` | `properties.low_gravity` is true or `properties.specialValue` is `-100`. |
+| `coil` | `properties.coil_heat` is greater than zero. |
+| `fusion` | `properties.fusion_threshold` is greater than zero. |
+| `fake` | `properties.fake` is true or `1`. |
+| `real` | `properties.fake` is absent, null, false, or `0`. |
 
 | GTNH domain | Record and item links |
 | --- | --- |
 | `cropsnh_crops` | One record per registered crop, linked to seeds, drops, soils and required underblocks. `data` includes biome tags, light bounds when configured, growth requirements, deterministic parent groups and mutation pools. |
 | `mobs_drops` | One record per MobsInfo mob key. The record links drops and includes base health, armor, drop amounts per successful roll, Looting and player restrictions, and special conditions. |
+| `gt_small_ores` | GregTech small ore records, with links to associated item forms. |
+| `tconstruct_materials` | Tinkers' Construct tool materials, with links to associated items. |
+| `structures` | Multiblock structures, including StructureLib records with IDs such as `sl:some.mod.TileClass`. |
 | `gt_underground_fluids` | One record per configured GregTech dimension. Each entry links its underground fluids and includes configured yields, selection weights and depletion rates. Use `item=<fluid-id>` to find all linked dimensions. |
 
-In these domain payloads, integer drop and fluid chances use basis points (`10000` is 100%). MobsInfo modifiers can change the effective chance; GregTech fluid chances are normalized from the configured weights.
+The new domains use the same locale and pinyin search support as other domains. Their linked items expose the records in `GET /api/v1/items/{id}` under `domains[]`.
+
+Structure detail `data` may include `controllerFacing` (controller orientation), `maxTier` (highest tier), `channels` (entries with `name`, `min`, and `max`), and `variants`. Each variant has `tier`, `dimensions`, `totalBlocks`, `controllerPos`, `blockCounts`, and `voxels`. All variants use the same top-level `palette` and `models` as the base layout. Resolved model quads have `a: [atlas, x, y]` for their texture.
+
+In the drop and underground fluid payloads, integer drop and fluid chances use basis points (`10000` is 100%). MobsInfo modifiers can change the effective chance; GregTech fluid chances are normalized from the configured weights.
 
 The Space Pump and Gas Siphon appear as separate `gt5u` recipe lookups. They include the cached fluid yield and extraction selectors. They are marked `properties.fake` because the NEI displays do not describe a complete machine recipe.
 

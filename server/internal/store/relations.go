@@ -4,8 +4,12 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"unicode"
 
 	"github.com/CaeliaEve/NeoNEI/server/internal/dump"
 )
@@ -204,19 +208,93 @@ func (s *Store) RecipeSummaries(ids []string) ([]RecipeSummary, error) {
 }
 
 type RecipeFilters struct {
-	Adapter, VoltageTier string
+	Adapter, VoltageTier           string
+	MinVoltageTier, MaxVoltageTier string
+	Circuit                        *int
+	Special                        string
 }
 
-func (f RecipeFilters) sql(alias string) (string, []any) {
+var voltageTiers = []string{"ULV", "LV", "MV", "HV", "EV", "IV", "LuV", "ZPM", "UV", "UHV", "UEV", "UIV", "UMV", "UXV", "MAX"}
+
+var recipeSpecialPredicates = map[string]string{
+	"cleanroom":   `(json_extract(r.payload_json, '$.properties.cleanroom') = 1 OR json_extract(r.payload_json, '$.properties.specialValue') = -200)`,
+	"low_gravity": `(json_extract(r.payload_json, '$.properties.low_gravity') = 1 OR json_extract(r.payload_json, '$.properties.specialValue') = -100)`,
+	"coil":        `coalesce(json_extract(r.payload_json, '$.properties.coil_heat'), 0) > 0`,
+	"fusion":      `coalesce(json_extract(r.payload_json, '$.properties.fusion_threshold'), 0) > 0`,
+	"fake":        `json_extract(r.payload_json, '$.properties.fake') = 1`,
+	"real":        `coalesce(json_extract(r.payload_json, '$.properties.fake'), 0) = 0`,
+}
+
+func (f RecipeFilters) Validate() error {
+	// Empty filters mean all. Adapter IDs are extensible, but whitespace is not an ID.
+	if strings.IndexFunc(f.Adapter, unicode.IsSpace) >= 0 {
+		return errors.New("adapter must be an ID without whitespace, or empty")
+	}
+	for _, tier := range []struct{ name, value string }{
+		{"voltageTier", f.VoltageTier}, {"minVoltageTier", f.MinVoltageTier}, {"maxVoltageTier", f.MaxVoltageTier},
+	} {
+		if tier.value != "" && !slices.Contains(voltageTiers, tier.value) {
+			return fmt.Errorf("%s must be a GregTech tier (ULV through MAX), or empty", tier.name)
+		}
+	}
+	if lo, hi := f.voltageBounds(); lo > hi {
+		return errors.New("minVoltageTier must not exceed maxVoltageTier")
+	}
+	if f.Circuit != nil && (*f.Circuit < 0 || *f.Circuit > 255) {
+		return errors.New("circuit must be an integer between 0 and 255")
+	}
+	if _, ok := recipeSpecialPredicates[f.Special]; f.Special != "" && !ok {
+		return errors.New("special must be cleanroom, low_gravity, coil, fusion, fake, real, or empty")
+	}
+	return nil
+}
+
+func (f RecipeFilters) voltageBounds() (lo, hi int) {
+	hi = len(voltageTiers) - 1
+	if f.MinVoltageTier != "" {
+		lo = slices.Index(voltageTiers, f.MinVoltageTier)
+	}
+	if f.MaxVoltageTier != "" {
+		hi = slices.Index(voltageTiers, f.MaxVoltageTier)
+	}
+	return lo, hi
+}
+
+func (f RecipeFilters) sql() (string, []any) {
 	var where string
 	var args []any
 	if f.Adapter != "" {
-		where += ` AND ` + alias + `.adapter=:adapter`
+		where += ` AND r.adapter=:adapter`
 		args = append(args, sql.Named("adapter", f.Adapter))
 	}
-	if f.VoltageTier != "" {
-		where += ` AND ` + alias + `.voltage_tier=:tier`
+	if f.MinVoltageTier != "" || f.MaxVoltageTier != "" {
+		lo, hi := f.voltageBounds()
+		var params []string
+		if lo >= 0 && hi >= lo {
+			for i, tier := range voltageTiers[lo : hi+1] {
+				if f.VoltageTier != "" && f.VoltageTier != tier {
+					continue
+				}
+				name := "tier" + strconv.Itoa(i)
+				params = append(params, ":"+name)
+				args = append(args, sql.Named(name, tier))
+			}
+		}
+		if len(params) == 0 {
+			where += ` AND 0`
+		} else {
+			where += ` AND r.voltage_tier IN (` + strings.Join(params, ",") + `)`
+		}
+	} else if f.VoltageTier != "" {
+		where += ` AND r.voltage_tier=:tier`
 		args = append(args, sql.Named("tier", f.VoltageTier))
+	}
+	if f.Circuit != nil {
+		where += ` AND json_extract(r.payload_json, '$.properties.circuit') = :circuit`
+		args = append(args, sql.Named("circuit", *f.Circuit))
+	}
+	if special := recipeSpecialPredicates[f.Special]; special != "" {
+		where += ` AND ` + special
 	}
 	return where, args
 }
@@ -228,12 +306,12 @@ func (s *Store) ItemRecipes(id, direction, category, lang string, page, limit in
 		match += ` AND direction=:direction`
 		args = append(args, sql.Named("direction", direction))
 	}
-	if where, filterArgs := filters.sql("r"); where != "" {
+	if where, filterArgs := filters.sql(); where != "" {
 		match += ` AND EXISTS (SELECT 1 FROM recipes r WHERE r.id=recipe_edges.recipe_id` + where + `)`
 		args = append(args, filterArgs...)
 	}
 	p := new(ItemRecipesPage)
-	// Facets include direction/adapter/tier, before selecting one category.
+	// Facets include all filters except the selected category.
 	var err error
 	p.Categories, err = collect(s.db, `WITH hits AS (SELECT category_id, count(DISTINCT recipe_id) AS n `+match+` GROUP BY category_id)
   SELECT `+categoryColumns+`hits.n FROM hits JOIN categories c ON c.id=hits.category_id`+
@@ -280,7 +358,7 @@ func (s *Store) CategoryRecipes(id, lang string, filters RecipeFilters, page, li
 	if err != nil {
 		return nil, notFound(err)
 	}
-	where, args := filters.sql("r")
+	where, args := filters.sql()
 	from := ` FROM recipes r WHERE r.category_id=:id` + where
 	args = append(args, sql.Named("id", id))
 	if err = s.db.QueryRow(`SELECT count(*)`+from, args...).Scan(&p.Total); err != nil {

@@ -44,6 +44,7 @@ type ItemSummary struct {
 }
 type ItemQuery struct {
 	Q, Lang, Kind, Mod, Ore, Group, Sort string
+	Exclude                              []string
 	Page, Limit                          int
 }
 type ItemPage struct {
@@ -160,13 +161,24 @@ func (s *Store) SearchItems(q ItemQuery) (*ItemPage, error) {
 	for _, filter := range []struct{ value, clause, name string }{
 		{q.Mod, `e.mod_id=:mod`, "mod"},
 		{q.Group, `e.group_key=:group_key`, "group_key"},
-		{q.Ore, `EXISTS (SELECT 1 FROM ore_dict o WHERE o.item_id=e.id AND o.ore_name=:ore)`, "ore"},
 	} {
 		if filter.value == "" {
 			continue
 		}
 		predicates = append(predicates, filter.clause)
 		args = append(args, sql.Named(filter.name, filter.value))
+	}
+	if strings.Contains(q.Ore, "*") {
+		predicates = append(predicates, `e.kind='item' AND EXISTS (
+ SELECT 1 FROM ore_dict o WHERE o.item_id=e.id AND lower(o.ore_name) LIKE :ore_like ESCAPE '\')`)
+		args = append(args, sql.Named("ore_like", oreLike(q.Ore)))
+	} else if q.Ore != "" {
+		predicates = append(predicates, `EXISTS (SELECT 1 FROM ore_dict o WHERE o.item_id=e.id AND o.ore_name=:ore)`)
+		args = append(args, sql.Named("ore", q.Ore))
+	}
+	if clause, excludeArgs := itemExclusion(q.Exclude); clause != "" {
+		predicates = append(predicates, clause)
+		args = append(args, excludeArgs...)
 	}
 	where := ""
 	if len(predicates) > 0 {

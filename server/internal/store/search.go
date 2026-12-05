@@ -2,9 +2,53 @@ package store
 
 import (
 	"database/sql"
+	"database/sql/driver"
+	"strconv"
 	"strings"
 	"unicode"
+
+	"modernc.org/sqlite"
 )
+
+func init() {
+	// SQLite's lower() only folds ASCII. Item names and registry keys can contain Unicode.
+	sqlite.MustRegisterDeterministicScalarFunction("neonei_contains_any", -1, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+		if len(args) < 2 {
+			return false, nil
+		}
+		text, _ := args[0].(string)
+		text = strings.ToLower(text)
+		for _, arg := range args[1:] {
+			if term, ok := arg.(string); ok && strings.Contains(text, term) {
+				return true, nil
+			}
+		}
+		return false, nil
+	})
+}
+
+func itemExclusion(terms []string) (string, []any) {
+	var params, pinyin []string
+	var args []any
+	for i, term := range terms {
+		if term == "" {
+			continue
+		}
+		name := "exclude" + strconv.Itoa(i)
+		arg := ":" + name
+		params = append(params, arg)
+		pinyin = append(pinyin, `instr(lower(t.pinyin_full),`+arg+`)>0`, `instr(lower(t.pinyin_abbr),`+arg+`)>0`)
+		args = append(args, sql.Named(name, strings.ToLower(term)))
+	}
+	if len(params) == 0 {
+		return "", nil
+	}
+	suffix := `,` + strings.Join(params, `,`) + `)`
+	// Use the i18n primary key to check all translations of each candidate.
+	return `NOT neonei_contains_any(e.registry` + suffix + ` AND NOT EXISTS (
+ SELECT 1 FROM i18n t WHERE t.entity_kind=e.kind AND t.entity_id=e.id AND (
+ neonei_contains_any(t.plain_name` + suffix + ` OR ` + strings.Join(pinyin, ` OR `) + `))`, args
+}
 
 // Match translations independently of the locale selected for display.
 func localizedMatch(kind, id string, tooltip bool) string {
@@ -41,8 +85,12 @@ func isCJK(r rune) bool {
 	return unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul)
 }
 
-func searchPrefix(q string) string {
-	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(q) + "%"
+var likeEscapes = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
+func searchPrefix(q string) string { return likeEscapes.Replace(q) + "%" }
+
+func oreLike(ore string) string {
+	return strings.ReplaceAll(likeEscapes.Replace(strings.ToLower(ore)), "*", "%")
 }
 
 // CJKChars emits separate tokens so FTS can match a contiguous Chinese substring.
