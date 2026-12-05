@@ -70,15 +70,13 @@ let nextChange = Infinity
 
 function paint(sprite: Playback, now: number) {
   const { element, timeline, scale } = sprite
-  const phase = phaseAt(timeline, now)
-  const index = frameIndex(timeline, phase)
-  const [x, y] = timeline.frames[index]
+  const { x, y, next } = frameAtTime(timeline, now)
   const position = `${-x * scale}px ${-y * scale}px`
   if (position !== sprite.position) {
     element.style.setProperty('--sprite-frame', position)
     sprite.position = position
   }
-  sprite.next = now + (timeline.ends[index] - phase)
+  sprite.next = next
 }
 
 function syncClock() {

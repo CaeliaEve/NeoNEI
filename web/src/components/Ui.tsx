@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type ComponentProps, type ReactNode } from 'react'
+import { useCallback, useEffect, useId, useState, type ComponentProps, type ReactNode } from 'react'
 import {
   adapters, recipeSpecials, voltageTiers, type CategorySummary, type Entities, type ItemSummary, type Paging, type RecipeSpecial, type VoltageTier,
 } from '../api/types'
@@ -139,13 +139,15 @@ export function ItemGrid({ items, byPosition = false, canvasSprites = false }: {
   items: ItemSummary[]; byPosition?: boolean; canvasSprites?: boolean
 }) {
   const { route, catalogId, animations } = useCatalog()
-  const gridRef = useRef<HTMLDivElement>(null)
-  return <div ref={gridRef} className={`slot-grid${canvasSprites ? ' slot-grid-batched' : ''}`}>
+  const [canvasUnavailable, setCanvasUnavailable] = useState(false)
+  const disableCanvas = useCallback(() => setCanvasUnavailable(true), [])
+  const batched = canvasSprites && !canvasUnavailable
+  return <div className={`slot-grid${batched ? ' slot-grid-batched' : ''}`}>
     {items.map((item, index) => (
       <ItemSlot key={byPosition ? index : item.id} stacks={[{ item }]}
-        selected={route.name === 'item' && route.id === item.id} hideSprite={canvasSprites} />
+        selected={route.name === 'item' && route.id === item.id} hideSprite={batched} />
     ))}
-    {canvasSprites && <SpriteCanvas gridRef={gridRef} items={items} catalogId={catalogId} animations={animations} />}
+    {batched && <SpriteCanvas items={items} catalogId={catalogId} animations={animations} onUnavailable={disableCanvas} />}
   </div>
 }
 

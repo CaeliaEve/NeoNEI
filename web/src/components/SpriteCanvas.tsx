@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, type RefObject } from 'react'
+import { useEffect, useLayoutEffect, useRef } from 'react'
 import { atlasUrl } from '../api/client'
 import type { ItemSummary } from '../api/types'
 import { frameAtTime, spriteTimeline, type SpriteTimeline } from './spriteAnimation'
@@ -7,44 +7,93 @@ const TILE = 64
 const ICON_SIZE = 32
 const GLINT_PERIOD_MS = 2600
 const GLINT_TILE = 96
+const MAX_ATLAS_CACHE = 32
 const useBrowserLayoutEffect = typeof document === 'undefined' ? useEffect : useLayoutEffect
 
-const atlasImages = new Map<string, HTMLImageElement>()
-const atlasListeners = new Map<string, Set<() => void>>()
+type DecodedAtlas = ImageBitmap | HTMLImageElement
 
-export function warmAtlasImage(src: string): HTMLImageElement | null {
-  if (!src || typeof Image === 'undefined') return null
-  const cached = atlasImages.get(src)
-  if (cached) return cached
-  const img = new Image()
-  img.decoding = 'async'
-  img.addEventListener('load', () => {
-    const callbacks = atlasListeners.get(src)
-    if (!callbacks) return
-    atlasListeners.delete(src)
-    for (const cb of callbacks) cb()
-  }, { once: true })
-  img.addEventListener('error', () => { atlasListeners.delete(src) }, { once: true })
-  atlasImages.set(src, img)
-  img.src = src
-  return img
+const atlasDecoded = new Map<string, DecodedAtlas>()
+const atlasLoading = new Set<string>()
+const atlasListeners = new Map<string, Set<(src: string) => void>>()
+
+function putDecodedAtlas(src: string, source: DecodedAtlas) {
+  const existing = atlasDecoded.get(src)
+  if (existing && existing !== source && typeof ImageBitmap !== 'undefined' && existing instanceof ImageBitmap) {
+    existing.close()
+  }
+  atlasDecoded.delete(src)
+  atlasDecoded.set(src, source)
+  if (atlasDecoded.size > MAX_ATLAS_CACHE) {
+    const oldest = atlasDecoded.entries().next().value
+    if (oldest) {
+      atlasDecoded.delete(oldest[0])
+      if (typeof ImageBitmap !== 'undefined' && oldest[1] instanceof ImageBitmap) oldest[1].close()
+    }
+  }
 }
 
-export function getAtlasImage(src: string, onLoad: () => void): HTMLImageElement | null {
-  const img = warmAtlasImage(src)
-  if (!img) return null
-  if (img.complete && img.naturalWidth > 0) return img
+function touchDecodedAtlas(src: string): DecodedAtlas | null {
+  const hit = atlasDecoded.get(src)
+  if (!hit) return null
+  atlasDecoded.delete(src)
+  atlasDecoded.set(src, hit)
+  return hit
+}
+
+function notifyAtlasReady(src: string) {
+  const callbacks = atlasListeners.get(src)
+  if (!callbacks) return
+  atlasListeners.delete(src)
+  for (const cb of callbacks) cb(src)
+}
+
+export function warmAtlasImage(src: string) {
+  if (!src || typeof Image === 'undefined' || atlasDecoded.has(src) || atlasLoading.has(src)) return
+  atlasLoading.add(src)
+  const img = new Image()
+  img.decoding = 'async'
+  const finish = (source: DecodedAtlas) => {
+    atlasLoading.delete(src)
+    putDecodedAtlas(src, source)
+    notifyAtlasReady(src)
+  }
+  const fail = () => {
+    atlasLoading.delete(src)
+    atlasListeners.delete(src)
+  }
+  img.addEventListener('load', () => {
+    // Decode 2048x2048 PNG off the main thread so canvas drawImage never stalls page flips.
+    if (typeof createImageBitmap === 'function') {
+      void createImageBitmap(img).then(finish, () => finish(img))
+    } else if (typeof img.decode === 'function') {
+      void img.decode().then(() => finish(img), () => finish(img))
+    } else {
+      finish(img)
+    }
+  }, { once: true })
+  img.addEventListener('error', fail, { once: true })
+  img.src = src
+}
+
+export function getAtlasImage(src: string, onLoad: (loadedSrc: string) => void): DecodedAtlas | null {
+  const hit = touchDecodedAtlas(src)
+  if (hit) return hit
   let set = atlasListeners.get(src)
   if (!set) {
     set = new Set()
     atlasListeners.set(src, set)
   }
   set.add(onLoad)
+  warmAtlasImage(src)
   return null
 }
 
 export function clearAtlasImageCache() {
-  atlasImages.clear()
+  for (const source of atlasDecoded.values()) {
+    if (typeof ImageBitmap !== 'undefined' && source instanceof ImageBitmap) source.close()
+  }
+  atlasDecoded.clear()
+  atlasLoading.clear()
   atlasListeners.clear()
 }
 
@@ -71,7 +120,9 @@ function getGlintTile(): HTMLCanvasElement | null {
   return tile
 }
 
+type SlotCoord = { x: number; y: number }
 type SlotEntry = {
+  slotIndex: number
   x: number
   y: number
   src: string
@@ -81,6 +132,22 @@ type SlotEntry = {
   hasEffect: boolean
   lastFrame: number
   next: number
+  drawn: boolean
+}
+
+type CanvasSurface = {
+  width: number
+  height: number
+  dpr: number
+  coords: SlotCoord[]
+  mainCtx: CanvasRenderingContext2D | null
+  base: HTMLCanvasElement | null
+  mask: HTMLCanvasElement | null
+  glint: HTMLCanvasElement | null
+  baseCtx: CanvasRenderingContext2D | null
+  maskCtx: CanvasRenderingContext2D | null
+  glintCtx: CanvasRenderingContext2D | null
+  glintPattern: CanvasPattern | null
 }
 
 function sizeCanvas(canvas: HTMLCanvasElement, w: number, h: number, dpr: number) {
@@ -97,41 +164,111 @@ function sizeCanvas(canvas: HTMLCanvasElement, w: number, h: number, dpr: number
   return ctx
 }
 
-export function SpriteCanvas({ gridRef, items, catalogId, animations }: {
-  gridRef: RefObject<HTMLDivElement | null>
+export function SpriteCanvas({ items, catalogId, animations, onUnavailable }: {
   items: ItemSummary[]
   catalogId: string
   animations: boolean
+  onUnavailable?: () => void
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
-  const offscreenRef = useRef<{ base: HTMLCanvasElement; mask: HTMLCanvasElement; glint: HTMLCanvasElement } | null>(null)
+  const surfaceRef = useRef<CanvasSurface>({
+    width: 0, height: 0, dpr: 1, coords: [], mainCtx: null,
+    base: null, mask: null, glint: null, baseCtx: null, maskCtx: null, glintCtx: null, glintPattern: null,
+  })
+  const runtimeRef = useRef<{
+    slots: SlotEntry[]
+    animated: SlotEntry[]
+    hasGlint: boolean
+    animations: boolean
+    nextAnimChange: number
+    rafId: number | null
+    redraw: (now: number, full: boolean) => void
+    onResize: () => void
+    syncLoop: () => void
+  }>({
+    slots: [], animated: [], hasGlint: false, animations, nextAnimChange: Infinity, rafId: null,
+    redraw: () => {}, onResize: () => {}, syncLoop: () => {},
+  })
 
+  // Measure layout and bind ResizeObserver + visibilitychange ONCE per mount (never on page flips!).
   useBrowserLayoutEffect(() => {
-    const grid = gridRef.current
     const canvas = canvasRef.current
-    if (!grid || !canvas || !catalogId || !items.length) return
+    const grid = canvas?.parentElement as HTMLDivElement | null
+    if (!grid || !canvas) return
+    const s = surfaceRef.current
+    const rt = runtimeRef.current
 
-    let disposed = false
-    let rafId: number | null = null
-    let width = 0
-    let height = 0
-    let dpr = 1
-    let mainCtx: CanvasRenderingContext2D | null = null
-    let baseCtx: CanvasRenderingContext2D | null = null
-    let maskCtx: CanvasRenderingContext2D | null = null
-    let glintCtx: CanvasRenderingContext2D | null = null
-    let glintPattern: CanvasPattern | null = null
-    let slots: SlotEntry[] = []
-    let animated: SlotEntry[] = []
-    let hasGlint = false
-    let nextAnimChange = Infinity
-    let needsFullDraw = true
+    const ensureGlintBuffers = () => {
+      if (!rt.hasGlint || s.width <= 0 || s.height <= 0) return
+      s.base ??= document.createElement('canvas')
+      s.mask ??= document.createElement('canvas')
+      s.glint ??= document.createElement('canvas')
+      const bw = Math.max(1, Math.round(s.width * s.dpr))
+      const bh = Math.max(1, Math.round(s.height * s.dpr))
+      if (!s.baseCtx || s.base.width !== bw || s.base.height !== bh) {
+        s.baseCtx = sizeCanvas(s.base, s.width, s.height, s.dpr)
+        s.maskCtx = sizeCanvas(s.mask, s.width, s.height, s.dpr)
+        s.glintCtx = sizeCanvas(s.glint, s.width, s.height, s.dpr)
+        const tile = getGlintTile()
+        s.glintPattern = s.glintCtx && tile ? s.glintCtx.createPattern(tile, 'repeat') : null
+      }
+    }
 
-    const onImageLoad = () => {
-      if (disposed) return
-      needsFullDraw = true
-      renderFrame(performance.now())
-      syncLoop()
+    const paintGlintPass = (now: number) => {
+      if (!s.mainCtx || !s.base || !s.mask || !s.glint || !s.glintCtx || !s.glintPattern) return
+      const phase = rt.animations
+        ? (((now % GLINT_PERIOD_MS) + GLINT_PERIOD_MS) % GLINT_PERIOD_MS) / GLINT_PERIOD_MS
+        : 0.5
+      const offset = phase * GLINT_TILE
+      s.glintCtx.globalCompositeOperation = 'source-over'
+      s.glintCtx.globalAlpha = rt.animations ? 0.78 : 0.42
+      s.glintCtx.clearRect(0, 0, s.width, s.height)
+      s.glintCtx.save()
+      s.glintCtx.translate(-offset, -offset)
+      s.glintCtx.fillStyle = s.glintPattern
+      s.glintCtx.fillRect(offset, offset, s.width + GLINT_TILE, s.height + GLINT_TILE)
+      s.glintCtx.restore()
+      s.glintCtx.globalAlpha = 1
+      s.glintCtx.globalCompositeOperation = 'destination-in'
+      s.glintCtx.drawImage(s.mask, 0, 0, s.width, s.height)
+      s.glintCtx.globalCompositeOperation = 'source-over'
+
+      s.mainCtx.clearRect(0, 0, s.width, s.height)
+      s.mainCtx.drawImage(s.base, 0, 0, s.width, s.height)
+      s.mainCtx.drawImage(s.glint, 0, 0, s.width, s.height)
+    }
+
+    const onImageLoad = (loadedSrc: string) => {
+      if (!s.mainCtx || s.width <= 0 || s.height <= 0) return
+      ensureGlintBuffers()
+      const targetCtx = rt.hasGlint ? s.baseCtx : s.mainCtx
+      if (!targetCtx) return
+      const now = performance.now()
+      let touched = false
+      for (const slot of rt.slots) {
+        if (slot.src !== loadedSrc) continue
+        const img = touchDecodedAtlas(loadedSrc)
+        if (!img) continue
+        let sx = slot.sx, sy = slot.sy
+        if (rt.animations && slot.timeline) {
+          const sample = frameAtTime(slot.timeline, now)
+          sx = sample.x
+          sy = sample.y
+          slot.lastFrame = sample.index
+          slot.next = sample.next
+          rt.nextAnimChange = Math.min(rt.nextAnimChange, sample.next)
+        }
+        targetCtx.clearRect(slot.x, slot.y, ICON_SIZE, ICON_SIZE)
+        targetCtx.drawImage(img, sx, sy, TILE, TILE, slot.x, slot.y, ICON_SIZE, ICON_SIZE)
+        if (rt.hasGlint && slot.hasEffect && s.maskCtx) {
+          s.maskCtx.clearRect(slot.x, slot.y, ICON_SIZE, ICON_SIZE)
+          s.maskCtx.drawImage(img, sx, sy, TILE, TILE, slot.x, slot.y, ICON_SIZE, ICON_SIZE)
+        }
+        slot.drawn = true
+        touched = true
+      }
+      if (touched && rt.hasGlint) paintGlintPass(now)
+      rt.syncLoop()
     }
 
     const drawSlot = (ctx: CanvasRenderingContext2D, slot: SlotEntry, sx: number, sy: number) => {
@@ -142,188 +279,191 @@ export function SpriteCanvas({ gridRef, items, catalogId, animations }: {
       return true
     }
 
-    const paintGlintPass = (now: number) => {
-      if (!mainCtx || !baseCtx || !maskCtx || !glintCtx || !offscreenRef.current) return
-      const tile = getGlintTile()
-      if (!tile) return
-      glintPattern ??= glintCtx.createPattern(tile, 'repeat')
-      if (!glintPattern) return
-      const phase = animations ? (((now % GLINT_PERIOD_MS) + GLINT_PERIOD_MS) % GLINT_PERIOD_MS) / GLINT_PERIOD_MS : 0.5
-      const offset = phase * GLINT_TILE
-      glintCtx.globalCompositeOperation = 'source-over'
-      glintCtx.globalAlpha = animations ? 0.78 : 0.42
-      glintCtx.clearRect(0, 0, width, height)
-      glintCtx.save()
-      glintCtx.translate(-offset, -offset)
-      glintCtx.fillStyle = glintPattern
-      glintCtx.fillRect(offset, offset, width + GLINT_TILE, height + GLINT_TILE)
-      glintCtx.restore()
-      glintCtx.globalAlpha = 1
-      glintCtx.globalCompositeOperation = 'destination-in'
-      glintCtx.drawImage(offscreenRef.current.mask, 0, 0, width, height)
-      glintCtx.globalCompositeOperation = 'source-over'
-
-      mainCtx.clearRect(0, 0, width, height)
-      mainCtx.drawImage(offscreenRef.current.base, 0, 0, width, height)
-      mainCtx.drawImage(offscreenRef.current.glint, 0, 0, width, height)
-    }
-
-    const renderFrame = (now: number) => {
-      if (!mainCtx || width <= 0 || height <= 0) return
-      const targetCtx = hasGlint ? baseCtx : mainCtx
+    rt.redraw = (now: number, full: boolean) => {
+      if (!s.mainCtx || s.width <= 0 || s.height <= 0) return
+      ensureGlintBuffers()
+      const targetCtx = rt.hasGlint ? s.baseCtx : s.mainCtx
       if (!targetCtx) return
 
-      if (needsFullDraw) {
-        needsFullDraw = false
-        targetCtx.clearRect(0, 0, width, height)
-        if (hasGlint && maskCtx) maskCtx.clearRect(0, 0, width, height)
-        nextAnimChange = Infinity
-        for (const slot of slots) {
+      if (full) {
+        targetCtx.clearRect(0, 0, s.width, s.height)
+        if (rt.hasGlint && s.maskCtx) s.maskCtx.clearRect(0, 0, s.width, s.height)
+        rt.nextAnimChange = Infinity
+        for (const slot of rt.slots) {
           let sx = slot.sx, sy = slot.sy
-          if (animations && slot.timeline) {
+          if (rt.animations && slot.timeline) {
             const sample = frameAtTime(slot.timeline, now)
             sx = sample.x
             sy = sample.y
             slot.lastFrame = sample.index
             slot.next = sample.next
-            nextAnimChange = Math.min(nextAnimChange, sample.next)
+            rt.nextAnimChange = Math.min(rt.nextAnimChange, sample.next)
           } else {
             slot.lastFrame = 0
             slot.next = Infinity
           }
-          const drawn = drawSlot(targetCtx, slot, sx, sy)
-          if (drawn && hasGlint && slot.hasEffect && maskCtx) {
-            drawSlot(maskCtx, slot, sx, sy)
+          slot.drawn = drawSlot(targetCtx, slot, sx, sy)
+          if (slot.drawn && rt.hasGlint && slot.hasEffect && s.maskCtx) {
+            drawSlot(s.maskCtx, slot, sx, sy)
           }
         }
-        if (hasGlint) paintGlintPass(now)
+        if (rt.hasGlint) paintGlintPass(now)
         return
       }
 
-      if (animations && animated.length && now >= nextAnimChange) {
-        nextAnimChange = Infinity
-        for (const slot of animated) {
+      if (rt.animations && rt.animated.length && now >= rt.nextAnimChange) {
+        rt.nextAnimChange = Infinity
+        for (const slot of rt.animated) {
           if (now >= slot.next && slot.timeline) {
             const sample = frameAtTime(slot.timeline, now)
-            if (sample.index !== slot.lastFrame) {
+            if (sample.index !== slot.lastFrame || !slot.drawn) {
               const drawn = drawSlot(targetCtx, slot, sample.x, sample.y)
               if (drawn) {
+                slot.drawn = true
                 slot.lastFrame = sample.index
-                if (hasGlint && slot.hasEffect && maskCtx) drawSlot(maskCtx, slot, sample.x, sample.y)
+                if (rt.hasGlint && slot.hasEffect && s.maskCtx) drawSlot(s.maskCtx, slot, sample.x, sample.y)
               }
             }
             slot.next = sample.next
           }
-          nextAnimChange = Math.min(nextAnimChange, slot.next)
+          rt.nextAnimChange = Math.min(rt.nextAnimChange, slot.next)
         }
       }
 
-      if (hasGlint) paintGlintPass(now)
+      if (rt.hasGlint) paintGlintPass(now)
     }
 
     const tick = (now: number) => {
-      rafId = null
-      if (disposed || document.visibilityState !== 'visible') return
-      renderFrame(now)
-      syncLoop()
+      rt.rafId = null
+      if (document.visibilityState !== 'visible') return
+      rt.redraw(now, false)
+      rt.syncLoop()
     }
 
-    const syncLoop = () => {
-      const shouldRun = !disposed && animations && document.visibilityState === 'visible'
-        && (animated.length > 0 || hasGlint) && width > 0 && height > 0
+    rt.syncLoop = () => {
+      const shouldRun = rt.animations && document.visibilityState === 'visible'
+        && (rt.animated.length > 0 || rt.hasGlint) && s.width > 0 && s.height > 0
       if (shouldRun) {
-        rafId ??= requestAnimationFrame(tick)
-      } else if (rafId !== null) {
-        cancelAnimationFrame(rafId)
-        rafId = null
+        rt.rafId ??= requestAnimationFrame(tick)
+      } else if (rt.rafId !== null) {
+        cancelAnimationFrame(rt.rafId)
+        rt.rafId = null
       }
     }
 
-    const measure = () => {
-      if (disposed) return
+    const measureCoords = () => {
+      const nodes = grid.querySelectorAll<HTMLElement>('.item-slot')
+      const next: SlotCoord[] = new Array(nodes.length)
+      for (let i = 0; i < nodes.length; i++) {
+        next[i] = { x: nodes[i].offsetLeft + 2, y: nodes[i].offsetTop + 2 }
+      }
+      s.coords = next
+    }
+
+    rt.onResize = () => {
       const w = grid.clientWidth
       const h = grid.clientHeight
       if (w <= 0 || h <= 0) return
-      width = w
-      height = h
-      dpr = Math.max(1, window.devicePixelRatio || 1)
-      canvas.style.width = `${w}px`
-      canvas.style.height = `${h}px`
-      mainCtx = sizeCanvas(canvas, w, h, dpr)
-
-      const nodes = grid.querySelectorAll<HTMLElement>('.item-slot')
-      slots = []
-      animated = []
-      hasGlint = false
-      const count = Math.min(items.length, nodes.length)
-      for (let i = 0; i < count; i++) {
-        const item = items[i]
-        if (item.iconAtlas == null || item.iconX == null || item.iconY == null) continue
-        const el = nodes[i]
-        const timeline = item.iconAnim ? spriteTimeline(item.iconAnim) : null
-        const entry: SlotEntry = {
-          x: el.offsetLeft + 2,
-          y: el.offsetTop + 2,
-          src: atlasUrl(item.iconAtlas, catalogId),
-          sx: timeline ? timeline.frames[0][0] : item.iconX,
-          sy: timeline ? timeline.frames[0][1] : item.iconY,
-          timeline,
-          hasEffect: !!item.hasEffect,
-          lastFrame: -1,
-          next: -Infinity,
-        }
-        slots.push(entry)
-        if (timeline) animated.push(entry)
-        if (entry.hasEffect) hasGlint = true
+      const dpr = Math.max(1, window.devicePixelRatio || 1)
+      const resized = w !== s.width || h !== s.height || dpr !== s.dpr || !s.mainCtx
+      if (resized) {
+        s.width = w
+        s.height = h
+        s.dpr = dpr
+        canvas.style.width = `${w}px`
+        canvas.style.height = `${h}px`
+        s.mainCtx = sizeCanvas(canvas, w, h, dpr)
+        if (!s.mainCtx) { onUnavailable?.(); return }
       }
-
-      if (hasGlint) {
-        if (!offscreenRef.current) {
-          offscreenRef.current = {
-            base: document.createElement('canvas'),
-            mask: document.createElement('canvas'),
-            glint: document.createElement('canvas'),
-          }
-        }
-        baseCtx = sizeCanvas(offscreenRef.current.base, w, h, dpr)
-        maskCtx = sizeCanvas(offscreenRef.current.mask, w, h, dpr)
-        glintCtx = sizeCanvas(offscreenRef.current.glint, w, h, dpr)
-        glintPattern = null
-      } else {
-        baseCtx = null
-        maskCtx = null
-        glintCtx = null
+      measureCoords()
+      for (const slot of rt.slots) {
+        const coord = s.coords[slot.slotIndex]
+        if (coord) { slot.x = coord.x; slot.y = coord.y }
       }
-
-      needsFullDraw = true
-      renderFrame(performance.now())
-      syncLoop()
+      rt.redraw(performance.now(), true)
+      rt.syncLoop()
     }
 
     const onVisibility = () => {
       if (document.visibilityState === 'visible') {
-        nextAnimChange = -Infinity
-        for (const slot of animated) slot.next = -Infinity
+        rt.nextAnimChange = -Infinity
+        for (const slot of rt.animated) slot.next = -Infinity
       }
-      syncLoop()
+      rt.syncLoop()
     }
 
-    measure()
+    rt.onResize()
     document.addEventListener('visibilitychange', onVisibility)
     let resizeObserver: ResizeObserver | undefined
     if (typeof ResizeObserver !== 'undefined') {
-      resizeObserver = new ResizeObserver(() => measure())
+      resizeObserver = new ResizeObserver(() => {
+        const w = grid.clientWidth, h = grid.clientHeight, dpr = Math.max(1, window.devicePixelRatio || 1)
+        if (w !== s.width || h !== s.height || dpr !== s.dpr) rt.onResize()
+      })
       resizeObserver.observe(grid)
     }
 
     return () => {
-      disposed = true
-      if (rafId !== null) cancelAnimationFrame(rafId)
+      if (rt.rafId !== null) { cancelAnimationFrame(rt.rafId); rt.rafId = null }
       document.removeEventListener('visibilitychange', onVisibility)
       resizeObserver?.disconnect()
       for (const callbacks of atlasListeners.values()) callbacks.delete(onImageLoad)
     }
-  }, [gridRef, items, catalogId, animations])
+  }, [onUnavailable])
+
+  // Fast page-flip path: zero ResizeObserver teardown, zero DOM layout reads when slot count matches!
+  useBrowserLayoutEffect(() => {
+    const grid = canvasRef.current?.parentElement as HTMLDivElement | null
+    const s = surfaceRef.current
+    const rt = runtimeRef.current
+    rt.animations = animations
+
+    if (!grid || !catalogId || !items.length) {
+      rt.slots = []
+      rt.animated = []
+      rt.hasGlint = false
+      if (s.mainCtx && s.width > 0 && s.height > 0) s.mainCtx.clearRect(0, 0, s.width, s.height)
+      rt.syncLoop()
+      return
+    }
+
+    // Only re-measure slot coordinates if grid size or slot count changed (e.g. last partial page or resize).
+    if (!s.mainCtx || s.coords.length < items.length) {
+      rt.onResize()
+    }
+    const coords = s.coords
+    const slots: SlotEntry[] = []
+    const animated: SlotEntry[] = []
+    let hasGlint = false
+    const count = Math.min(items.length, coords.length)
+    for (let i = 0; i < count; i++) {
+      const item = items[i]
+      if (item.iconAtlas == null || item.iconX == null || item.iconY == null) continue
+      const timeline = item.iconAnim ? spriteTimeline(item.iconAnim) : null
+      const entry: SlotEntry = {
+        slotIndex: i,
+        x: coords[i].x,
+        y: coords[i].y,
+        src: atlasUrl(item.iconAtlas, catalogId),
+        sx: timeline ? timeline.frames[0][0] : item.iconX,
+        sy: timeline ? timeline.frames[0][1] : item.iconY,
+        timeline,
+        hasEffect: !!item.hasEffect,
+        lastFrame: -1,
+        next: -Infinity,
+        drawn: false,
+      }
+      slots.push(entry)
+      if (timeline) animated.push(entry)
+      if (entry.hasEffect) hasGlint = true
+    }
+
+    rt.slots = slots
+    rt.animated = animated
+    rt.hasGlint = hasGlint
+    rt.redraw(performance.now(), true)
+    rt.syncLoop()
+  }, [items, catalogId, animations])
 
   return <canvas ref={canvasRef} className="slot-grid-canvas" aria-hidden="true" />
 }
