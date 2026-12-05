@@ -1,5 +1,5 @@
 import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from 'react'
-import { api } from '../api/client'
+import { api, atlasUrl } from '../api/client'
 import type { ItemPage, ItemSort, Kind, Meta } from '../api/types'
 import { pageNumber } from '../routes'
 import { useCatalog, useDebounced, useText } from '../state'
@@ -10,8 +10,22 @@ const exclusion = /^-[\p{L}\p{Nd}\p{Script=Han}\p{Script=Hiragana}\p{Script=Kata
 const trailingMod = /(?:^|\s)@([^\s]*)$/
 const useBrowserLayoutEffect = typeof document === 'undefined' ? useEffect : useLayoutEffect
 
-const MAX_CACHE = 48
+const MAX_CACHE = 96
 const pageCache = new Map<string, ItemPage>()
+const inflight = new Map<string, Promise<ItemPage>>()
+const warmedAtlases = new Set<string>()
+
+function warmAtlases(catalogId: string, data: ItemPage) {
+  if (!catalogId || typeof Image === 'undefined') return
+  for (const item of data.items) {
+    if (item.iconAtlas == null) continue
+    const src = atlasUrl(item.iconAtlas, catalogId)
+    if (warmedAtlases.has(src)) continue
+    warmedAtlases.add(src)
+    const img = new Image()
+    img.src = src
+  }
+}
 
 function getCachedPage(key: string): ItemPage | undefined {
   const hit = pageCache.get(key)
@@ -21,17 +35,67 @@ function getCachedPage(key: string): ItemPage | undefined {
   return hit
 }
 
-function putCachedPage(key: string, data: ItemPage) {
+function putCachedPage(key: string, data: ItemPage, catalogId = '') {
   pageCache.delete(key)
   pageCache.set(key, data)
   if (pageCache.size > MAX_CACHE) {
     const oldest = pageCache.keys().next().value
     if (oldest !== undefined) pageCache.delete(oldest)
   }
+  warmAtlases(catalogId, data)
+}
+
+function loadCachedPage(key: string, catalogId: string, params: Parameters<typeof api.items>[0]): Promise<ItemPage> {
+  const cached = getCachedPage(key)
+  if (cached) return Promise.resolve(cached)
+  const existing = inflight.get(key)
+  if (existing) return existing
+  const promise = api.items(params).then(data => {
+    putCachedPage(key, data, catalogId)
+    return data
+  }).finally(() => { inflight.delete(key) })
+  inflight.set(key, promise)
+  return promise
 }
 
 export function clearBrowserCache() {
   pageCache.clear()
+  inflight.clear()
+  warmedAtlases.clear()
+}
+
+export interface WheelState {
+  accum: number
+  lastAt: number
+  lastTouchAt: number
+}
+
+export function consumeWheelStep(
+  input: { deltaY: number; deltaX?: number; deltaMode?: number; shiftKey?: boolean },
+  state: WheelState,
+  now: number,
+): number {
+  // Windows Chromium/Firefox maps Shift+vertical-wheel into deltaX with deltaY=0.
+  const raw = input.deltaY || (input.shiftKey ? (input.deltaX ?? 0) : 0)
+  if (!raw) return 0
+  const mode = input.deltaMode ?? 0
+  const px = mode === 1 ? raw * 32 : mode === 2 ? raw * 120 : raw
+  const step = input.shiftKey ? 10 : 1
+  // Discrete physical mouse wheel notch (±100/±120px or line/page mode): immediate 1:1 with 0ms cooldown.
+  if (mode !== 0 || Math.abs(px) >= 50) {
+    state.accum = 0
+    state.lastAt = now
+    return Math.sign(px) * step
+  }
+  // Precision touchpad / micro-pixel scroll: accumulate to 60px per page with idle reset.
+  if (now - state.lastAt > 180 || Math.sign(px) !== Math.sign(state.accum)) state.accum = 0
+  state.lastAt = now
+  state.accum += px
+  if (Math.abs(state.accum) < 60 || now - state.lastTouchAt < 45) return 0
+  const dir = Math.sign(state.accum)
+  state.accum = 0
+  state.lastTouchAt = now
+  return dir * step
 }
 
 export function computeBrowserLimit(width: number, height: number): number {
@@ -98,13 +162,14 @@ export function removeBrowserToken(input: string, token: string) {
 export function ItemBrowser({ drawerOpen, onDrawerClose }: { drawerOpen?: boolean; onDrawerClose?: () => void }) {
   const { catalogId, lang, meta, query, updateQuery, searchOpen } = useCatalog()
   const t = useText()
+  const panelRef = useRef<HTMLElement>(null)
   const grid = useRef<HTMLDivElement>(null)
-  const pagerRef = useRef<HTMLDivElement>(null)
   const search = useRef<HTMLDivElement>(null)
   const field = useRef<HTMLInputElement>(null)
   const help = useRef<HTMLButtonElement>(null)
-  const wheelAt = useRef(-Infinity)
-  const wheelAccum = useRef(0)
+  const wheelState = useRef<WheelState>({ accum: 0, lastAt: -Infinity, lastTouchAt: -Infinity })
+  const lastDirRef = useRef<1 | -1>(1)
+  const urlTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const cancelEdit = useRef(false)
   const [limit, setLimit] = useState(60)
   const [layoutReady, setLayoutReady] = useState(typeof document === 'undefined')
@@ -131,10 +196,56 @@ export function ItemBrowser({ drawerOpen, onDrawerClose }: { drawerOpen?: boolea
   const kind = inlineKind ?? (kindRaw === 'item' || kindRaw === 'fluid' ? kindRaw : 'all')
   const sortRaw = query.get('sort')
   const sort: ItemSort = sortRaw === 'nei' || sortRaw === 'relevance' ? sortRaw : ''
-  const page = pageNumber(query.get('browserPage'))
+  const urlPage = pageNumber(query.get('browserPage'))
+  // Keep rapid wheel paging local to ItemBrowser so scrolling never triggers full-workbench re-renders.
+  const [localPage, setLocalPage] = useState(urlPage)
+  const pageRef = useRef(urlPage)
+  const syncedUrlPageRef = useRef(urlPage)
+  const page = localPage
 
-  // Always replace history state so flipping NEI pages never pollutes the Back stack.
-  const onPage = (next: number) => updateQuery({ browserPage: next === 1 ? null : next }, true)
+  const cancelUrlSync = () => {
+    clearTimeout(urlTimerRef.current)
+    urlTimerRef.current = undefined
+  }
+  const flushPageToUrl = useEffectEvent(() => {
+    cancelUrlSync()
+    const target = pageRef.current
+    if (target === urlPage) { syncedUrlPageRef.current = target; return }
+    syncedUrlPageRef.current = target
+    updateQuery({ browserPage: target === 1 ? null : target }, true)
+  })
+  const setBrowserPage = useEffectEvent((next: number, immediate = false) => {
+    pageRef.current = next
+    setLocalPage(next)
+    cancelUrlSync()
+    if (immediate) {
+      syncedUrlPageRef.current = next
+      updateQuery({ browserPage: next === 1 ? null : next }, true)
+    } else {
+      urlTimerRef.current = setTimeout(() => flushPageToUrl(), 180)
+    }
+  })
+
+  // Sync from external URL changes (Back/Forward, filter reset) without clobbering active wheel bursts.
+  useEffect(() => {
+    if (urlPage === syncedUrlPageRef.current) return
+    cancelUrlSync()
+    syncedUrlPageRef.current = urlPage
+    pageRef.current = urlPage
+    setLocalPage(urlPage)
+  }, [urlPage])
+  useEffect(() => {
+    const onPopState = () => {
+      cancelUrlSync()
+      const restored = pageNumber(new URLSearchParams(location.search).get('browserPage'))
+      syncedUrlPageRef.current = restored
+      pageRef.current = restored
+      setLocalPage(restored)
+    }
+    window.addEventListener('popstate', onPopState)
+    return () => { window.removeEventListener('popstate', onPopState); cancelUrlSync() }
+  }, [])
+
   const filterScope = catalogId && !waiting ? JSON.stringify([catalogId, q, exclude, mod, ore, kind, sort, lang]) : ''
   const keyFor = (targetPage: number) => filterScope ? `${filterScope}:${limit}:${targetPage}` : ''
   const pageKey = layoutReady ? keyFor(page) : ''
@@ -162,8 +273,8 @@ export function ItemBrowser({ drawerOpen, onDrawerClose }: { drawerOpen?: boolea
       const nextLimit = computeBrowserLimit(width, height)
       if (nextLimit !== limit) {
         if (!initial) {
-          const nextPage = anchorPage(page, limit, nextLimit)
-          if (nextPage !== page) onPage(nextPage)
+          const nextPage = anchorPage(pageRef.current, limit, nextLimit)
+          if (nextPage !== pageRef.current) setBrowserPage(nextPage, true)
         }
         setLimit(nextLimit)
       }
@@ -183,78 +294,70 @@ export function ItemBrowser({ drawerOpen, onDrawerClose }: { drawerOpen?: boolea
     return () => { observer.disconnect(); clearTimeout(timer) }
   }, [])
 
-  // Fetch current page only on cache miss.
+  // Fetch current page on cache miss, reusing any in-flight prefetch without aborting it.
   useEffect(() => {
     if (!pageKey || getCachedPage(pageKey)) return
-    const controller = new AbortController()
-    api.items({ q, exclude, mod, ore, kind, sort, page, lang, limit }, controller.signal).then(
-      data => {
-        if (controller.signal.aborted) return
-        putCachedPage(pageKey, data)
-        setFetched({ key: pageKey, data })
-      },
-      error => {
-        if (controller.signal.aborted) return
-        setFetched({ key: pageKey, error: error instanceof Error ? error : new Error(String(error)) })
-      },
-    )
-    return () => controller.abort()
+    let active = true
+    const run = () => {
+      void loadCachedPage(pageKey, catalogId, { q, exclude, mod, ore, kind, sort, page, lang, limit }).then(
+        data => { if (active) setFetched({ key: pageKey, data }) },
+        error => { if (active) setFetched({ key: pageKey, error: error instanceof Error ? error : new Error(String(error)) }) },
+      )
+    }
+    if (inflight.has(pageKey) || inflight.size < 4) { run(); return () => { active = false } }
+    const timer = setTimeout(run, 35)
+    return () => { active = false; clearTimeout(timer) }
   }, [pageKey, attempt]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // Clamp out-of-range page URL silently once real total is known.
   const clampResultPage = useEffectEvent(() => {
-    if (activeData && activeData.page > lastPage(activeData)) onPage(lastPage(activeData))
+    if (activeData && activeData.page > lastPage(activeData)) setBrowserPage(lastPage(activeData), true)
   })
   useEffect(() => clampResultPage(), [activeData])
 
-  // Silently prefetch adjacent NEI pages (+1 and -1 with wrap-around) for 0ms instant flips.
+  // Directional lookahead prefetch (+1, +2, +3, -1 in scroll direction) + atlas pre-warming.
   useEffect(() => {
-    if (!pageKey || !activeData || waiting) return
-    const totalPages = lastPage(activeData)
-    if (totalPages <= 1) return
-    const targets = [...new Set([stepNeiPage(page, totalPages, 1), stepNeiPage(page, totalPages, -1)])]
-      .filter(target => target !== page && !getCachedPage(keyFor(target)))
+    if (!pageKey || !displayed || waiting || last <= 1) return
+    const dir = lastDirRef.current
+    const offsets = [dir, dir * 2, dir * 3, -dir]
+    const targets = [...new Set(offsets.map(offset => stepNeiPage(page, last, offset)))]
+      .filter(target => target !== page && !getCachedPage(keyFor(target)) && !inflight.has(keyFor(target)))
     if (!targets.length) return
-    const controller = new AbortController()
+    let budget = Math.max(0, 4 - inflight.size)
     for (const target of targets) {
+      if (budget-- <= 0) break
       const targetKey = keyFor(target)
-      void api.items({ q, exclude, mod, ore, kind, sort, page: target, lang, limit }, controller.signal)
-        .then(data => { if (!controller.signal.aborted) putCachedPage(targetKey, data) })
+      void loadCachedPage(targetKey, catalogId, { q, exclude, mod, ore, kind, sort, page: target, lang, limit })
         .catch(() => { /* Prefetch is best-effort. */ })
     }
-    return () => controller.abort()
-  }, [pageKey, activeData, waiting]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [pageKey, activeData, last, waiting]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const stepBy = useEffectEvent((delta: number) => {
-    if (!displayed || last <= 1) return
+    if (!displayed || last <= 1 || !delta) return
+    lastDirRef.current = delta > 0 ? 1 : -1
     setEditingPage(false)
-    onPage(stepNeiPage(currentPage, last, delta))
+    const base = Math.min(pageRef.current, last)
+    setBrowserPage(stepNeiPage(base, last, delta))
   })
 
-  const wheelPage = useEffectEvent((event: WheelEvent, el: HTMLDivElement) => {
-    if (!event.deltaY || event.ctrlKey || !displayed || last <= 1) return
-    // On narrow scrollable drawers, let native vertical scrolling work.
-    if (el === grid.current && el.scrollHeight > el.clientHeight + 2) return
+  const wheelPage = useEffectEvent((event: WheelEvent) => {
+    if (event.ctrlKey || !displayed || last <= 1) return
+    if (!event.deltaY && !(event.shiftKey && event.deltaX)) return
+    const target = event.target instanceof Element ? event.target : null
+    if (target?.closest('.mod-suggestions, select')) return
+    // On narrow scrollable drawers, let native vertical scrolling work inside the slot list.
+    const slotBox = grid.current
+    if (slotBox && target && slotBox.contains(target) && slotBox.scrollHeight > slotBox.clientHeight + 2) return
     event.preventDefault()
-    const now = performance.now()
-    if (now - wheelAt.current < 70) return
-    const delta = event.deltaMode === 1 ? event.deltaY * 32 : event.deltaY
-    if (Math.sign(delta) !== Math.sign(wheelAccum.current)) wheelAccum.current = 0
-    wheelAccum.current += delta
-    if (Math.abs(wheelAccum.current) < 32) return
-    const direction = Math.sign(wheelAccum.current)
-    wheelAccum.current = 0
-    wheelAt.current = now
-    stepBy(direction * (event.shiftKey ? 10 : 1))
+    const delta = consumeWheelStep(event, wheelState.current, performance.now())
+    if (delta) stepBy(delta)
   })
   useEffect(() => {
-    const targets = [grid.current, pagerRef.current].filter((el): el is HTMLDivElement => !!el)
-    const cleanups = targets.map(el => {
-      const listener = (event: WheelEvent) => wheelPage(event, el)
-      el.addEventListener('wheel', listener, { passive: false })
-      return () => el.removeEventListener('wheel', listener)
-    })
-    return () => cleanups.forEach(release => release())
+    const panel = panelRef.current
+    if (!panel) return
+    const listener = (event: WheelEvent) => wheelPage(event)
+    panel.addEventListener('wheel', listener, { passive: false })
+    return () => panel.removeEventListener('wheel', listener)
   }, [])
 
   useEffect(() => {
@@ -278,7 +381,13 @@ export function ItemBrowser({ drawerOpen, onDrawerClose }: { drawerOpen?: boolea
     if (searchOpen || !drawerOpen && grid.current?.getClientRects().length === 0) setSyntaxOpen(false)
   }, [drawerOpen, searchOpen])
 
-  const filter = (key: string, value: string) => updateQuery({ [key]: value, browserPage: null }, true)
+  const filter = (key: string, value: string) => {
+    cancelUrlSync()
+    syncedUrlPageRef.current = 1
+    pageRef.current = 1
+    setLocalPage(1)
+    updateQuery({ [key]: value, browserPage: null }, true)
+  }
   const chips = [...(ore ? [`#${ore}`] : []), ...exclude.map(term => `-${term}`)]
   const suggestions = focused && !dismissed && !syntaxOpen ? matchModSuggestions(raw, mods) : []
   const activeSuggestion = Math.min(highlight, suggestions.length - 1)
@@ -291,11 +400,11 @@ export function ItemBrowser({ drawerOpen, onDrawerClose }: { drawerOpen?: boolea
   const commitPageDraft = (rawDraft: string) => {
     const next = clampPageInput(rawDraft, currentPage, last)
     setEditingPage(false)
-    if (next !== currentPage) onPage(next)
+    if (next !== currentPage) setBrowserPage(next, true)
   }
 
   return (
-    <aside id="items-drawer" className="nei-panel item-browser" aria-label={t('browser')}
+    <aside ref={panelRef} id="items-drawer" className="nei-panel item-browser" aria-label={t('browser')}
       data-drawer-open={drawerOpen || undefined} role={drawerOpen ? 'dialog' : undefined} aria-modal={drawerOpen || undefined}>
       <div className="browser-heading">
         <h2>{t('browser')}</h2>
@@ -360,7 +469,7 @@ export function ItemBrowser({ drawerOpen, onDrawerClose }: { drawerOpen?: boolea
           <option value="">{t('auto')}</option><option value="nei">{t('neiOrder')}</option><option value="relevance">{t('relevance')}</option>
         </select>
       </div>
-      <div className="nei-browser-pager" ref={pagerRef}>
+      <div className="nei-browser-pager">
         <button className="nei-button mini" aria-label={t('previousPage')} title={t('prevPageHint')}
           disabled={!displayed || last <= 1} onClick={event => stepBy(event.shiftKey ? -10 : -1)}>‹</button>
         {editingPage ? (
@@ -385,7 +494,7 @@ export function ItemBrowser({ drawerOpen, onDrawerClose }: { drawerOpen?: boolea
         <button className="nei-button mini" aria-label={t('nextPage')} title={t('nextPageHint')}
           disabled={!displayed || last <= 1} onClick={event => stepBy(event.shiftKey ? 10 : 1)}>›</button>
       </div>
-      <div className="browser-slots" ref={grid}>
+      <div className="browser-slots" ref={grid} onPointerDownCapture={() => flushPageToUrl()}>
         {activeError ? (
           <div className="panel-message" role="alert">
             <p>{activeError.message}</p>

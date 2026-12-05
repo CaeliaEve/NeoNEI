@@ -1,7 +1,7 @@
 import { describe, expect, test, vi } from 'vitest'
 import { api } from './api/client'
 import { adapters, type RecipeSummary } from './api/types'
-import { anchorPage, computeBrowserLimit, matchModSuggestions, parseBrowserQuery, parseModQuery, removeBrowserToken, stepNeiPage } from './components/ItemBrowser'
+import { anchorPage, computeBrowserLimit, consumeWheelStep, matchModSuggestions, parseBrowserQuery, parseModQuery, removeBrowserToken, stepNeiPage } from './components/ItemBrowser'
 import { atlasStyle, formatAmount, formatChance } from './components/ItemSprite'
 import { parseMcText } from './components/McText'
 import { isWideRecipe, recipeLayout } from './recipes/RecipeCard'
@@ -84,6 +84,25 @@ describe('item browser capacity and suggestions', () => {
     expect(anchorPage(3, 60, 120)).toBe(2)
     expect(anchorPage(4, 120, 96)).toBe(4)
     expect(anchorPage(3, 0, 120)).toBe(1)
+  })
+
+  test('maps rapid discrete mouse notches 1:1 with zero cooldown, handles Windows Shift+deltaX, and smooths touchpad deltas', () => {
+    const wheel = { accum: 0, lastAt: -Infinity, lastTouchAt: -Infinity }
+    // 5 rapid physical mouse notches arriving 15ms apart: zero dropped ticks.
+    expect([0, 15, 30, 45, 60].map(t => consumeWheelStep({ deltaY: 100 }, wheel, t))).toEqual([1, 1, 1, 1, 1])
+    // Windows browsers convert Shift+vertical-wheel into deltaX with deltaY=0.
+    expect(consumeWheelStep({ deltaY: 0, deltaX: 100, shiftKey: true }, wheel, 75)).toBe(10)
+    expect(consumeWheelStep({ deltaY: 0, deltaX: -120, shiftKey: true }, wheel, 90)).toBe(-10)
+    // Line-mode wheel (Firefox) triggers immediately.
+    expect(consumeWheelStep({ deltaY: -3, deltaMode: 1 }, wheel, 100)).toBe(-1)
+    // Precision touchpad micro-pixels accumulate to 60px and reset on idle or direction flip.
+    expect(consumeWheelStep({ deltaY: 25 }, wheel, 200)).toBe(0)
+    expect(consumeWheelStep({ deltaY: 25 }, wheel, 210)).toBe(0)
+    expect(consumeWheelStep({ deltaY: 20 }, wheel, 220)).toBe(1)
+    // Idle gap resets leftover accumulator.
+    expect(consumeWheelStep({ deltaY: 40 }, wheel, 300)).toBe(0)
+    expect(consumeWheelStep({ deltaY: 30 }, wheel, 550)).toBe(0)
+    expect(consumeWheelStep({ deltaY: 35 }, wheel, 560)).toBe(1)
   })
 
   const mods = [
