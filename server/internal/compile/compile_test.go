@@ -605,6 +605,75 @@ func TestCompileAnimatedCatalog(t *testing.T) {
 	}
 }
 
+func TestCompileFluidDisplays(t *testing.T) {
+	const (
+		registry   = "NotEnoughItems:neiFluidDisplay"
+		unused     = registry + "@0#0000000000000001"
+		input      = registry + "@0#0000000000000002"
+		output     = registry + "@0#0000000000000003"
+		returned   = registry + "@0#0000000000000004"
+		hidden     = registry + "@0#0000000000000005"
+		unusedMix  = registry + "@0#0000000000000006"
+		name       = "熔融钢"
+		ore        = "displayInline"
+		ghostGroup = "nei.fluid.displays"
+		mixedGroup = "nei.fluid.mixed"
+	)
+	opts := fixture(t)
+	opts.LocaleInputs = nil
+	items := []dump.Item{{Key: containerKey, Registry: "minecraft:bucket", ModID: "minecraft"}}
+	for _, key := range []string{unused, input, output, returned, hidden, unusedMix} {
+		items = append(items, dump.Item{Key: key, Registry: registry, ModID: "NotEnoughItems", Ores: []string{ore}, Hidden: key == hidden})
+	}
+	writeLines(t, opts.DumpDir, "items.jsonl.gz", items...)
+	writeLines(t, opts.DumpDir, "ore_dict.jsonl.gz", dump.OreGroup{Ore: "displayGroup", Members: []string{unused}})
+	writeLines(t, opts.DumpDir, "groups.jsonl.gz",
+		dump.ItemGroup{Key: ghostGroup, Order: 1, Representative: unused, Members: []string{unused}},
+		dump.ItemGroup{Key: mixedGroup, Order: 2, Representative: unusedMix, Members: []string{unusedMix, containerKey}})
+	writeLines(t, opts.DumpDir, "locales/zh_CN.jsonl.gz",
+		dump.LocaleEntry{Kind: "item", Key: unused, Name: name},
+		dump.LocaleEntry{Kind: "fluid", Key: fluidKey, Name: name})
+	choice := dump.RecipeChoice{Key: input, Returns: []dump.ReturnStack{{Kind: "item", Key: returned}}}
+	writeLines(t, opts.DumpDir, "recipes.jsonl.gz", dump.Recipe{Category: assembler,
+		Inputs:  []dump.RecipeInput{{Kind: "item", Choices: []dump.RecipeChoice{choice}}},
+		Outputs: []dump.RecipeOutput{{Kind: "item", Key: output}, {Kind: "item", Key: hidden}}})
+
+	res := must(compile.Compile(opts))(t)
+	c := must(store.OpenCatalog(opts.OutDir))(t)
+	t.Cleanup(func() { check(t, c.Close()) })
+	if res.Counts.Items != 4 || res.Counts.Fluids != 1 || res.Counts.OreGroups != 1 || res.Counts.Groups != 1 {
+		t.Errorf("catalog counts: %+v", res.Counts)
+	}
+	groups := must(c.ListGroups("", "zh_CN", 1, 10))(t)
+	if groups.Total != 1 || len(groups.Groups) != 1 || groups.Groups[0].Key != mixedGroup ||
+		groups.Groups[0].MemberCount != 1 || groups.Groups[0].Representative == nil ||
+		groups.Groups[0].Representative.ID != entityID("i_", containerKey) {
+		t.Errorf("expected ghost fluid group removed and mixed group updated: %+v", groups)
+	}
+	page := must(c.SearchItems(store.ItemQuery{Q: name, Lang: "zh_CN"}))(t)
+	if page.Total != 1 || len(page.Items) != 1 || page.Items[0].ID != entityID("f_", fluidKey) {
+		t.Errorf("expected only the fluid for its shared name: %+v", page)
+	}
+	page = must(c.SearchItems(store.ItemQuery{Kind: "item"}))(t)
+	if page.Total != 4 || len(page.Items) != 4 {
+		t.Errorf("item browse: %+v", page)
+	}
+	for _, key := range []string{containerKey, input, output, returned} {
+		id := entityID("i_", key)
+		if !slices.ContainsFunc(page.Items, func(item store.ItemSummary) bool { return item.ID == id }) {
+			t.Errorf("item %s missing from browse", key)
+		}
+	}
+	proxy := must(c.GetItem(entityID("i_", unused), "zh_CN"))(t)
+	if proxy.Name != name || len(proxy.Ores) != 0 {
+		t.Errorf("unused proxy details: %+v", proxy)
+	}
+	orePage := must(c.OreItems(ore, "zh_CN", 1, 10))(t)
+	if orePage.Total != 3 {
+		t.Errorf("ore members: %+v", orePage)
+	}
+}
+
 func fixture(t *testing.T) compile.Options {
 	t.Helper()
 	root := t.TempDir()

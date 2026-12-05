@@ -75,11 +75,13 @@ func (c *loader) load(opts Options, res *Result) error {
 	if err := inputDiagnostics(opts, res); err != nil {
 		return err
 	}
-	if err := c.indexSearch(); err != nil {
+	if _, err := c.tx.Exec(recipeIndexes); err != nil {
 		return err
 	}
-	_, err := c.tx.Exec(recipeIndexes)
-	return err
+	if err := c.hideUnusedFluidDisplays(); err != nil {
+		return err
+	}
+	return c.indexSearch()
 }
 
 // Count each supplemental dump once, even when used for both locales and icons.
@@ -325,6 +327,38 @@ INSERT OR IGNORE INTO recipe_edges
  json_each(ch.value,'$.returns') ret WHERE ret.value->>'key' <> '';
 UPDATE categories SET recipe_count=(SELECT count(*) FROM recipes WHERE category_id=categories.id);
 `
+
+// Older dumps can include NEI display stacks alongside the real fluids. Keep
+// stacks with recipe edges visible unless the dump already marked them hidden.
+func (c *loader) hideUnusedFluidDisplays() error {
+	const registry = "NotEnoughItems:neiFluidDisplay"
+	if err := c.exec(`UPDATE items SET hidden=1 WHERE registry=? AND hidden=0
+  AND NOT EXISTS (SELECT 1 FROM recipe_edges WHERE entity_id=items.id)`, registry); err != nil {
+		return err
+	}
+	if err := c.exec(`DELETE FROM ore_dict WHERE item_id IN (SELECT id FROM items WHERE registry=? AND hidden=1)`, registry); err != nil {
+		return err
+	}
+	if err := c.exec(`DELETE FROM groups WHERE group_key IN (
+  SELECT DISTINCT group_key FROM items WHERE registry=? AND hidden=1 AND group_key IS NOT NULL
+ ) AND NOT EXISTS (
+  SELECT 1 FROM items i WHERE i.group_key=groups.group_key AND i.hidden=0
+ )`, registry); err != nil {
+		return err
+	}
+	if err := c.exec(`UPDATE groups SET
+  member_count=(SELECT count(*) FROM items i WHERE i.group_key=groups.group_key AND i.hidden=0),
+  representative_id=CASE
+   WHEN representative_id IN (SELECT id FROM items WHERE registry=? AND hidden=1)
+   THEN (SELECT i.id FROM items i WHERE i.group_key=groups.group_key AND i.hidden=0 ORDER BY i.nei_order, i.id LIMIT 1)
+   ELSE representative_id END
+  WHERE group_key IN (
+   SELECT DISTINCT group_key FROM items WHERE registry=? AND hidden=1 AND group_key IS NOT NULL
+  )`, registry, registry); err != nil {
+		return err
+	}
+	return c.exec(`UPDATE items SET group_key=NULL WHERE registry=? AND hidden=1`, registry)
+}
 
 func (c *loader) domain(v dump.DomainRecord) error {
 	if v.ID == "" {
