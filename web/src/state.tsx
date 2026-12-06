@@ -183,7 +183,7 @@ function useNavigation() {
     setURL(readURL())
   }
   return {
-    route, query, href, navigate,
+    route, query, href, navigate, navigationIndex: index,
     back: () => { if (index > 0) history.back() },
     canBack: index > 0,
     forward: () => { if (index < maxIndex) history.forward() },
@@ -327,8 +327,14 @@ export function CatalogProvider({ catalogId, meta, children }: { catalogId: stri
         if (item && 'name' in item) toggleBookmark(item)
         break
       case 'p': nav.navigate(withQuery('/plan', { target: item?.id })); break
-      case 'backspace': nav.back(); break
-      case 'escape': setSlot(null); break
+      case 'backspace':
+        if (nav.route.name === 'plan') return
+        nav.back()
+        break
+      case 'escape':
+        if (nav.route.name === 'plan') return
+        setSlot(null)
+        break
       default: return
     }
     event.preventDefault()

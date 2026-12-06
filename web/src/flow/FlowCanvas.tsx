@@ -13,6 +13,7 @@ import type { CanvasViewport, NodePos, ProjectedGraph, VisualEdge, VisualNode, W
 export interface FlowCanvasHandle {
   fitView: () => void
   focusNode: (nodeId: string) => void
+  clearWireSelection: () => void
 }
 
 export interface FlowCanvasProps extends Pick<FlowNodeCardProps,
@@ -167,7 +168,8 @@ export function FlowCanvas({
   const zh = lang === 'zh_CN'
   const stage = useRef<HTMLDivElement>(null)
   const gesture = useRef<Gesture | null>(null)
-  const lastFit = useRef<{ key: FlowCanvasProps['fitKey']; topology: string; solved: boolean }>(null)
+  const userMoved = useRef(false)
+  const lastFit = useRef<{ key: FlowCanvasProps['fitKey']; topology: string; solved: boolean; width: number; height: number }>(null)
   const [size, setSize] = useState<Size>({ width: 0, height: 0 })
   const [viewport, setViewport] = useState(initialViewport)
   const [preview, setPreview] = useState<Record<string, NodePos>>(emptyPositions)
@@ -198,6 +200,7 @@ export function FlowCanvas({
   function fitView() {
     const element = stage.current
     if (!element?.clientWidth || !element.clientHeight) return
+    userMoved.current = false
     setViewport(computeFitViewport(graph.nodes, graph.edges, element.clientWidth, element.clientHeight))
     setSlot(null)
   }
@@ -206,6 +209,7 @@ export function FlowCanvas({
     if (!element?.clientWidth || !element.clientHeight) return
     const target = graph.nodes.find(node => node.id === nodeId || node.cluster?.nodeIds.includes(nodeId))
     if (!target) return
+    userMoved.current = true
     const cx = target.x + target.width / 2
     const cy = target.y + target.height / 2
     setViewport(current => {
@@ -214,7 +218,7 @@ export function FlowCanvas({
     })
     setSlot(null)
   }
-  useImperativeHandle(ref, () => ({ fitView, focusNode }))
+  useImperativeHandle(ref, () => ({ fitView, focusNode, clearWireSelection: () => setSelectedEdge(null) }))
 
   useLayoutEffect(() => {
     const element = stage.current!
@@ -232,8 +236,10 @@ export function FlowCanvas({
   useLayoutEffect(() => {
     if (!size.width || !size.height) return
     const previous = lastFit.current
-    if (previous?.key === fitKey && previous?.topology === topology && (previous.solved || !solved)) return
-    lastFit.current = { key: fitKey, topology, solved }
+    const layoutChanged = !previous || previous.key !== fitKey || previous.topology !== topology || (!previous.solved && solved)
+    const resizedBeforeMove = !userMoved.current && (previous?.width !== size.width || previous?.height !== size.height)
+    if (!layoutChanged && !resizedBeforeMove) return
+    lastFit.current = { key: fitKey, topology, solved, width: size.width, height: size.height }
     autoFit()
   }, [fitKey, topology, solved, size.width, size.height])
 
@@ -246,6 +252,7 @@ export function FlowCanvas({
     const multiplier = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? element.clientHeight : 1
     const factor = Math.exp(-clamp(event.deltaY * multiplier, -600, 600) * .0018)
     const anchor = screenPoint(event, element)
+    userMoved.current = true
     setViewport(current => zoomAt(current, anchor, factor))
     setSlot(null)
   })
@@ -307,7 +314,10 @@ export function FlowCanvas({
         if (next.size !== selectedNodeIds.size || [...next].some(id => !selectedNodeIds.has(id))) onSelectionChange(next)
       }
     }
-    if (active.kind === 'pan') setViewport({ ...active.viewport, panX: active.viewport.panX + dx, panY: active.viewport.panY + dy })
+    if (active.kind === 'pan') {
+      userMoved.current = true
+      setViewport({ ...active.viewport, panX: active.viewport.panX + dx, panY: active.viewport.panY + dy })
+    }
     else if (active.kind === 'marquee') setMarquee(boxBetween(active.start, point))
     else setPreview(draggedPositions(active.nodes, dx / active.viewport.scale, dy / active.viewport.scale))
   }
@@ -365,8 +375,9 @@ export function FlowCanvas({
   const focusedNodes = hover?.kind === 'node' ? new Set([hover.id])
     : focusedEdge ? new Set([focusedEdge.fromNodeId, focusedEdge.toNodeId]) : selectedNodeIds
   const suffix = mode === 'rate' ? `/${timeUnit}` : ''
-  const fitLabel = zh ? '适应视图' : 'Fit view'
+  const fitLabel = t('flowFitView')
   function zoomCenter(factor: number) {
+    userMoved.current = true
     setViewport(current => zoomAt(current, { x: size.width / 2, y: size.height / 2 }, factor))
     setSlot(null)
   }
@@ -423,6 +434,7 @@ export function FlowCanvas({
     {!!nodes.length && <FlowMinimap nodes={nodes} edges={edges} size={size} viewport={viewport} selected={selectedNodeIds}
       label={zh ? '在小地图中定位画布' : 'Center canvas using the minimap'}
       onCenter={point => {
+        userMoved.current = true
         setViewport(current => ({
           ...current, panX: size.width / 2 - point.x * current.scale, panY: size.height / 2 - point.y * current.scale,
         }))

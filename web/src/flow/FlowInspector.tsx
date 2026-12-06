@@ -13,7 +13,7 @@ import type { ClusterDef, ExpandPrefs, FlowProject, ProjectedGraph, VisualNode }
 type Tier = VoltageTier | ''
 type LimitsPatch = Partial<Record<'pinMachines' | 'maxMachines', number | null>>
 
-interface InspectorActions {
+export interface InspectorActions {
   onChangeMachine: (nodeId: string, patch: Partial<MachineConfig>) => void
   onChangeLimits: (nodeId: string, patch: LimitsPatch) => void
   onChangeChoice: (nodeId: string, slot: number, entityId: string | null) => void
@@ -432,7 +432,6 @@ function GraphOverview({ project, solution, presets, entities, actions }: {
 
 export function FlowInspector(props: FlowInspectorProps) {
   const { project, projected, selectedNodeIds, solution, presets, categories, open, onOpenChange } = props
-  const zh = useCatalog().lang === 'zh_CN'
   const t = useText()
   const [localOpen, setLocalOpen] = useState(true)
   const expanded = open ?? localOpen
@@ -448,7 +447,7 @@ export function FlowInspector(props: FlowInspectorProps) {
   const selected = singleId ? visuals.get(singleId) : undefined
   const recipe = singleId ? recipes.get(singleId) : undefined
   const cluster = singleId ? clusters.get(selected?.cluster?.id ?? singleId) : undefined
-  const title = zh ? '检查器' : 'Inspector'
+  const title = t('flowInspector')
   const toggleLabel = t(expanded ? 'collapse' : 'expand', { name: title })
   let content: ReactNode
   if (expanded) {

@@ -25,6 +25,8 @@ export interface FlowProject {
   positions: Record<string, NodePos>
   checkedRaw: string[]
   updatedAt: number
+  /** A deep-linked project that has not been edited since it was opened. */
+  linkedTarget?: boolean
 }
 
 export interface HistoryState {

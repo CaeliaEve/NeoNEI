@@ -49,6 +49,33 @@ export function saveStudioProjects({ projects, activeId }: StudioStorage): void 
   } catch { /* In-memory editing still works when storage is disabled or full. */ }
 }
 
+export function addProject<T extends StudioStorage>(studio: T, project: FlowProject): T {
+  return studio.projects.some(entry => entry.id === project.id) ? studio
+    : { ...studio, activeId: project.id, projects: [...studio.projects, project] }
+}
+
+export function switchProject<T extends StudioStorage>(studio: T, id: string): T {
+  return studio.activeId === id || !studio.projects.some(project => project.id === id) ? studio
+    : { ...studio, activeId: id }
+}
+
+export function renameProject(project: FlowProject, name: string): FlowProject {
+  const trimmed = name.trim()
+  return trimmed && trimmed !== project.name ? { ...project, name: trimmed } : project
+}
+
+export function replaceProject<T extends StudioStorage>(studio: T, project: FlowProject): T {
+  return { ...studio, projects: studio.projects.map(entry => entry.id === project.id ? project : entry) }
+}
+
+export function closeProject<T extends StudioStorage>(studio: T, id: string): T {
+  const index = studio.projects.findIndex(project => project.id === id)
+  if (index < 0) return studio
+  const projects = studio.projects.filter(project => project.id !== id)
+  const activeId = studio.activeId === id ? projects[Math.min(index, projects.length - 1)]?.id ?? null : studio.activeId
+  return { ...studio, projects, activeId }
+}
+
 export function pushHistory(past: readonly FlowProject[], snapshot: FlowProject): FlowProject[] {
   return [...past.slice(1 - historyLimit), snapshot]
 }
@@ -200,6 +227,13 @@ export function toggleClusterCollapsed(clusters: ClusterDef[], clusterId: string
     : clusters
 }
 
+export function renameCluster(clusters: ClusterDef[], clusterId: string, name: string): ClusterDef[] {
+  const trimmed = name.trim()
+  return trimmed && clusters.some(cluster => cluster.id === clusterId && cluster.name !== trimmed)
+    ? clusters.map(cluster => cluster.id === clusterId ? { ...cluster, name: trimmed } : cluster)
+    : clusters
+}
+
 export function dissolveCluster(clusters: ClusterDef[], clusterId: string): ClusterDef[] {
   const remaining = clusters.filter(cluster => cluster.id !== clusterId)
   return remaining.length === clusters.length ? clusters : remaining
@@ -283,9 +317,9 @@ function isGraph(value: unknown): value is FlowRequest {
 
 function isProject(value: unknown): value is FlowProject {
   if (!isRecord(value) || !onlyKeys(value, [
-    'id', 'name', 'graph', 'expandPrefs', 'clusters', 'positions', 'checkedRaw', 'updatedAt',
+    'id', 'name', 'graph', 'expandPrefs', 'clusters', 'positions', 'checkedRaw', 'updatedAt', 'linkedTarget',
   ]) || !nonEmptyString(value.id) || !nonEmptyString(value.name) || !isGraph(value.graph) ||
-    !nonNegative(value.updatedAt) || !strings(value.checkedRaw) || !unique(value.checkedRaw) ||
+    !nonNegative(value.updatedAt) || !optional(value.linkedTarget, bool) || !strings(value.checkedRaw) || !unique(value.checkedRaw) ||
     !recordOf(value.positions, item =>
       isRecord(item) && onlyKeys(item, ['x', 'y']) && finite(item.x) && finite(item.y))) return false
 

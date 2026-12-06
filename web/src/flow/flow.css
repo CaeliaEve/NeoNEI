@@ -1,3 +1,5 @@
+#root:has(> .flow-studio) { min-height: 0; }
+
 .flow-studio {
   --flow-grid-minor: color-mix(in srgb, var(--accent) 12%, transparent);
   --flow-grid-major: color-mix(in srgb, var(--accent) 24%, transparent);
@@ -63,18 +65,23 @@
   background: var(--dark-paper);
   box-shadow: inset 1px 1px var(--bevel-lo), inset -1px -1px var(--bevel-hi);
   color: var(--accent);
+  font-size: 13px;
+  line-height: 1.2;
   font-weight: bold;
 }
 
 .flow-studio-bar > .flow-project-tabs {
-  flex: 0 1 auto;
-  min-width: min(72px, 20vw);
+  flex: 1 1 150px;
+  min-width: 140px;
   padding: 2px;
   overflow: auto hidden;
   scrollbar-width: none;
 }
-.flow-project-tab { flex: none; max-width: 180px; }
-.flow-project-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.flow-project-tab { flex: none; max-width: 220px; }
+.flow-project-tab > button:not(.flow-project-name) { flex: none; padding: 2px 5px; }
+.flow-project-name { flex: 1 1 auto; min-width: 0; }
+.flow-project-name span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.flow-project-tab input { width: 110px; font: inherit; }
 .flow-param-readout { gap: 8px; margin-inline-start: auto; padding-inline-start: 8px; }
 .flow-param-readout strong { color: var(--accent); font-variant-numeric: tabular-nums; }
 .flow-param-field { color: var(--muted); }
@@ -124,6 +131,15 @@
   min-height: 0;
   overflow: hidden;
 }
+.flow-studio-notices {
+  position: absolute;
+  z-index: 3;
+  inset: 42px auto auto 8px;
+  display: grid;
+  gap: 4px;
+  max-width: min(440px, calc(100% - 16px));
+}
+.flow-studio-notices .flow-chip { padding: 6px 8px; box-shadow: 1px 2px var(--border); }
 .flow-studio[data-inspector-open="false"] .flow-workspace { grid-template-columns: minmax(0, 1fr); }
 .flow-studio[data-inspector-open="false"] .flow-inspector { display: none; }
 
@@ -172,7 +188,7 @@
   position: absolute;
   display: flex;
   flex-direction: column;
-  width: 256px;
+  width: 288px;
   min-width: 0;
   padding-bottom: 6px;
   border: 2px solid var(--border);
@@ -251,8 +267,18 @@
   box-shadow: inset 1px 1px var(--slot-hi);
 }
 .flow-port[data-direction="output"]::after { left: auto; right: -4px; }
+.flow-port-amount {
+  flex: none;
+  font-size: 10px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
 .flow-port:is(.open-port, [data-source="open_port"], [data-source="deficit"]) {
   color: var(--flow-well-gold);
+}
+.flow-port:is(.open-port, [data-source="open_port"], [data-source="deficit"]) .flow-port-amount {
+  color: inherit;
 }
 .flow-port:is(.open-port, [data-source="open_port"], [data-source="deficit"])::after { background: var(--gold); }
 button.flow-port:hover { background: var(--button-hover); }

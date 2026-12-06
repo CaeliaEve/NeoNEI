@@ -78,7 +78,7 @@ function CenterView() {
   switch (route.name) {
     case 'home': return <Overview />
     case 'missing': return <><PanelTitle>{t('unknownPage')}</PanelTitle><Link className="nei-button" to="/">{t('backInventory')}</Link></>
-    case 'plan': return <PlannerView key={catalogId} />
+    case 'plan': return null // The studio has its own full-viewport workbench.
   }
   if (!catalogId) return <p className="panel-message" role="status">{t('waiting')}</p>
   switch (route.name) {
@@ -127,7 +127,7 @@ function Workbench({ dark, setDark, catalogId, offline, ready, metaError, retryM
     }
   }, [drawer])
   const onWorkbenchKey = useEffectEvent((event: KeyboardEvent) => {
-    if (event.defaultPrevented || event.isComposing || searchOpen || settingsOpen) return
+    if (event.defaultPrevented || event.isComposing || searchOpen || settingsOpen || route.name === 'plan') return
     if (event.key === 'Escape' && drawer) {
       event.preventDefault()
       closeDrawer()
@@ -145,6 +145,14 @@ function Workbench({ dark, setDark, catalogId, offline, ready, metaError, retryM
     return () => window.removeEventListener('keydown', listener)
   }, [])
   useEffect(() => { window.scrollTo({ top: 0, behavior: 'instant' }) }, [path])
+  const dialogs = <>
+    <GlobalSearch />
+    <SettingsDialog dark={dark} setDark={setDark} catalogId={catalogId} offline={offline} ready={ready}
+      metaError={metaError} retryMeta={retryMeta} />
+    <McTooltip />
+  </>
+  if (route.name === 'plan') return <><PlannerView key={catalogId} dark={dark} setDark={setDark} />{dialogs}</>
+
   const wordmark = <Link className="wordmark" to="/" aria-label={`NeoNEI · ${t('inventory')}`}>
     <span className="brand-icon" aria-hidden="true">▦</span><span>Neo<span>NEI</span></span>
   </Link>
@@ -191,10 +199,7 @@ function Workbench({ dark, setDark, catalogId, offline, ready, metaError, retryM
       <span role="status">{status}{error ? ` · ${error}` : ''}</span>
       {retryMeta && <button type="button" className="nei-button mini" onClick={retryMeta}>{t('retryMeta')}</button>}
     </footer>}
-    <GlobalSearch />
-    <SettingsDialog dark={dark} setDark={setDark} catalogId={catalogId} offline={offline} ready={ready}
-      metaError={metaError} retryMeta={retryMeta} />
-    <McTooltip />
+    {dialogs}
   </>
 }
 

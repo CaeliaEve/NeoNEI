@@ -75,7 +75,7 @@ function PortRow({ port, direction, entities, suffix, isOpenTerminal, onOpenPort
   }
   const sprite = <ItemSprite icon={item} catalogId={catalogId} kind={item.kind} size={20} />
   const name = <span className="flow-port-name"><McText text={item.name} /></span>
-  const quantity = <span style={ellipsis}>{amount}</span>
+  const quantity = <span className="flow-port-amount">{amount}</span>
   const plus = isOpen && <span aria-hidden="true" style={{ flex: 'none' }}>+</span>
   const contents = direction === 'input'
     ? <>{sprite}{name}{quantity}{plus}</>

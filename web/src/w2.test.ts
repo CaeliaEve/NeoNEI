@@ -4,8 +4,9 @@ import { afterEach, describe, expect, test, vi } from 'vitest'
 import App, { updateWorkbenchDrawer } from './App'
 import { api } from './api/client'
 import {
-  adapters, recipeSpecials, voltageTiers, type CategorySummary, type DomainDetail, type IconAnim, type ItemDetail as Item,
-  type ItemRecipesPage, type ItemSummary, type RecipeSummary,
+  adapters, recipeSpecials, voltageTiers, type CategorySummary, type DomainDetail, type FlowEdge, type FlowNodeResult,
+  type FlowPort, type FlowRequest, type FlowResult, type IconAnim, type ItemDetail as Item, type ItemRecipesPage,
+  type ItemSummary, type RecipeSummary,
 } from './api/types'
 import { clearBrowserCache, ItemBrowser } from './components/ItemBrowser'
 import { ItemSlot } from './components/ItemSlot'
@@ -20,6 +21,14 @@ import {
   countVisibleBlocks, isLayerVisible, parseStructureVoxels, relativeToController, resolveEntity, structureAtlasUv, structureQuads,
   triangulateStructureQuad, unpackStructureColor, type StructureQuad,
 } from './domains/helpers'
+import { computeFitViewport, projectGraph } from './flow/flowLayout'
+import {
+  addProject, applyBaseBusPreset, closeProject, createCluster, createEmptyProject, dissolveCluster, exportProjectJson,
+  loadStudioProjects, parseImportedProject, pushHistory, redoProject, removeNodes, removeTarget, renameCluster, renameProject,
+  replaceNodeRecipe, replaceProject, saveStudioProjects, setInputCap, setNodeChoice, switchProject, toggleBaseBusEntity,
+  toggleClusterCollapsed, undoProject, updateNodeLimits, updateNodeMachine, upsertTarget,
+} from './flow/flowStore'
+import type { FlowProject, StudioStorage } from './flow/types'
 import { domainKeys, domainName, t } from './i18n'
 import { isWideRecipe, RecipeCard, recipeDomainLink } from './recipes/RecipeCard'
 import { PropertyList } from './recipes/parts'
@@ -30,7 +39,7 @@ import { CategoryIndex, CategoryView, computeTileGridCapacity, filterCategories,
 import { DomainIndex, DomainList, sortDomainCounts } from './views/DomainsView'
 import { ItemDetail, sortItemFacets, sortItemRecipes } from './views/ItemDetail'
 import { isUuidGroupKey, OreGroupIndex, oreQuickPrefixes } from './views/OreGroupView'
-import { defaultPlanOptions, emptyPlanChoices, fitsVoltage, hasPositiveYield, makePlanRequest, setRecipeOverride, toggleBaseItem } from './views/planner'
+import { PlannerView } from './views/PlannerView'
 
 const summary = (id: string, key: string, name: string, kind: ItemSummary['kind'] = 'item'): ItemSummary => ({
   id, key, name, plainName: name, kind, registry: key, modId: 'fixture', locale: 'zh_CN',
@@ -1021,35 +1030,295 @@ describe('adapter readouts and domain links', () => {
   })
 })
 
-describe('production plan requests', () => {
-  test('keeps recipe overrides and base bus IDs independent and can undo either', () => {
-    const initial = setRecipeOverride(emptyPlanChoices, 'i_steel', 'r_first')
-    const chosen = setRecipeOverride(toggleBaseItem(initial, 'i_coal'), 'i_steel', 'r_second')
-    const request = makePlanRequest('i_steel', 'zh_CN', { ...defaultPlanOptions, amount: 64, maxVoltageTier: 'HV' }, chosen)
-    expect(request).toEqual({
-      target: 'i_steel', lang: 'zh_CN', mode: 'rate', timeUnit: 's', objective: 'min_eu',
-      amount: 64, maxVoltageTier: 'HV', maxDepth: 6, maxNodes: 64,
-      overrides: { i_steel: 'r_second' }, baseBus: ['i_coal'],
-    })
-    const toggled = toggleBaseItem(toggleBaseItem(chosen, 'i_steel'), 'i_coal')
-    expect(setRecipeOverride(toggled, 'i_steel')).toEqual({ overrides: {}, baseBus: ['i_steel'] })
-    expect(initial).toEqual({ overrides: { i_steel: 'r_first' }, baseBus: [] })
-    expect(chosen.baseBus).toEqual(['i_coal'])
+const flowRecipes = ['a', 'b', 'c'].map(id => ({ id, recipeId: `r_${id}`, machine: {} }))
+
+function flowProject(): FlowProject {
+  const project = createEmptyProject('Steel plant', 'en_US')
+  return { ...project, graph: { ...project.graph, targets: [{ entityId: 'i_target', amount: 1 }], nodes: flowRecipes } }
+}
+
+function stubFlowStorage() {
+  const values = new Map<string, string>()
+  vi.stubGlobal('localStorage', {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => { values.set(key, value) },
+  })
+  return values
+}
+
+describe('NeoFlow project store', () => {
+  test('persists project tabs and the active tab; restores it when opening the studio again', () => {
+    const values = stubFlowStorage()
+    const first = flowProject()
+    const second = createEmptyProject('PTFE', 'zh_CN')
+    const third = createEmptyProject('Power', 'en_US')
+    const start: StudioStorage = loadStudioProjects()
+    expect(start).toEqual({ projects: [], activeId: null })
+    const tabs = addProject(addProject(addProject(start, first), second), third)
+    expect(tabs.activeId).toBe(third.id)
+    expect(addProject(tabs, first)).toBe(tabs)
+    expect(switchProject(tabs, 'missing')).toBe(tabs)
+    const named = renameProject(second, '  PTFE line  ')
+    expect(renameProject(named, ' ')).toBe(named)
+    const switched = switchProject(replaceProject(tabs, named), named.id)
+    saveStudioProjects(switched)
+    expect(loadStudioProjects()).toEqual({ projects: [first, named, third], activeId: named.id })
+    const closed = closeProject(closeProject(switched, first.id), named.id)
+    expect(closed).toEqual({ projects: [third], activeId: third.id })
+    expect(closeProject(closed, third.id)).toEqual(start)
+
+    values.set('neonei.flow.v1', JSON.stringify({ projects: [{ invalid: true }, first, first], activeId: 'missing' }))
+    expect(loadStudioProjects()).toEqual({ projects: [first], activeId: first.id })
+    values.set('neonei.flow.v1', 'invalid JSON')
+    expect(loadStudioProjects()).toEqual(start)
   })
 
-  test('offers only in-tier recipes with a possible positive net yield', () => {
-    const recipe: RecipeSummary = {
-      id: 'r_mix', category: 'mixer', order: 0, adapter: 'gt5u', grid: null, properties: {}, notes: [],
-      durationTicks: 20, euPerTick: 30, voltageTier: 'LV',
-      inputs: [{ kind: 'item', slot: 0, choices: [{ key: 'i_steel', chance: 10000, amount: 1, consume: 'consume', match: 'exact' }] }],
-      outputs: [{ key: 'i_steel', chance: 10000, amount: 1, min: 1, max: 1, slot: 0, role: 'result', kind: 'item' }],
+  test('undoes and redoes snapshots including non-solver edits, and keeps only the newest 50', () => {
+    const initial = flowProject()
+    const changed = {
+      ...initial, graph: updateNodeMachine(initial.graph, 'a', { voltageTier: 'HV' }),
+      checkedRaw: ['i_ore'], positions: { a: { x: 24, y: 48 } },
     }
-    expect(fitsVoltage(recipe, 'ULV')).toBe(false)
-    expect(fitsVoltage(recipe, 'LV')).toBe(true)
-    expect(fitsVoltage({ ...recipe, voltageTier: null }, 'ULV')).toBe(true)
-    expect(hasPositiveYield(recipe, 'i_steel')).toBe(false)
-    const alternate = { ...recipe.inputs![0].choices![0], key: 'i_other' }
-    expect(hasPositiveYield({ ...recipe, inputs: [{ ...recipe.inputs![0], choices: [...recipe.inputs![0].choices!, alternate] }] }, 'i_steel')).toBe(true)
+    const state = { past: pushHistory([], initial), future: [] }
+    const undone = undoProject(changed, state)
+    expect(undone).toEqual({ project: initial, history: { past: [], future: [changed] } })
+    expect(undoProject(undone.project, undone.history)).toEqual(undone)
+    const redone = redoProject(undone.project, undone.history)
+    expect(redone).toEqual({ project: changed, history: state })
+    expect(redoProject(redone.project, redone.history)).toEqual(redone)
+    const past = Array.from({ length: 56 }, (_, i) => ({ ...initial, name: `Snapshot ${i}` }))
+      .reduce<FlowProject[]>((history, entry) => pushHistory(history, entry), [])
+    expect(past).toHaveLength(50)
+    expect(past[0].name).toBe('Snapshot 6')
+    expect(undoProject(changed, { past, future: [] }).project.name).toBe('Snapshot 55')
+  })
+
+  test('edits node overclocks, machine limits and slot choices; recipe replacement preserves pinning', () => {
+    const { graph } = flowProject()
+    const configured = updateNodeMachine(graph, 'a', { preset: 'ebf', voltageTier: 'HV', coilTier: 'nichrome', parallel: 4 })
+    expect(updateNodeMachine(configured, 'a', { voltageTier: 'HV' })).toBe(configured)
+    expect(updateNodeMachine(configured, 'missing', { voltageTier: 'EV' })).toBe(configured)
+    expect(updateNodeMachine(configured, 'a', { parallel: undefined }).nodes[0].machine).not.toHaveProperty('parallel')
+    const limited = updateNodeLimits(configured, 'a', { pinMachines: 1.5, maxMachines: 4 })
+    expect(updateNodeLimits(limited, 'a', { pinMachines: -1, maxMachines: Infinity })).toBe(limited)
+    expect(updateNodeLimits(limited, 'a', { maxMachines: null }).nodes[0]).not.toHaveProperty('maxMachines')
+    const withChoice = setNodeChoice(limited, 'a', 0, 'i_copper')
+    expect(withChoice.nodes[0].choiceMap).toEqual({ 0: 'i_copper' })
+    expect(setNodeChoice(withChoice, 'a', -1, 'i_iron')).toBe(withChoice)
+    expect(setNodeChoice(withChoice, 'a', 0, null).nodes[0]).not.toHaveProperty('choiceMap')
+    const replaced = replaceNodeRecipe(withChoice, 'a', 'r_alt', 'lcr')
+    expect(replaced.nodes[0]).toEqual({
+      id: 'a', recipeId: 'r_alt', machine: { preset: 'lcr' }, pinMachines: 1.5, maxMachines: 4,
+    })
+    expect(replaced.nodes[1]).toBe(graph.nodes[1])
+    expect(graph.nodes[0]).toEqual({ id: 'a', recipeId: 'r_a', machine: {} })
+  })
+
+  test('updates the base bus, targets and input caps independently', () => {
+    const { graph } = flowProject()
+    const supplied = applyBaseBusPreset(graph, ['i_ore', 'f_water', 'i_ore', ''])
+    expect(supplied.baseBus).toEqual(['i_ore', 'f_water'])
+    expect(toggleBaseBusEntity(supplied, 'i_ore').baseBus).toEqual(['f_water'])
+    expect(toggleBaseBusEntity(supplied, 'i_coal').baseBus).toEqual(['i_ore', 'f_water', 'i_coal'])
+    const targets = upsertTarget(upsertTarget(supplied, 'i_target', 16), 'f_resin', 1000)
+    expect(upsertTarget(targets, 'f_resin', Infinity)).toBe(targets)
+    expect(upsertTarget(targets, 'f_resin', 0)).toBe(targets)
+    expect(targets.targets).toEqual([{ entityId: 'i_target', amount: 16 }, { entityId: 'f_resin', amount: 1000 }])
+    expect(removeTarget(targets, 'i_target').targets).toEqual([{ entityId: 'f_resin', amount: 1000 }])
+    const capped = setInputCap(setInputCap(targets, 'f_water', 0), 'i_ore', 8)
+    expect(capped.maxInputs).toEqual({ f_water: 0, i_ore: 8 })
+    expect(setInputCap(capped, 'f_water', -1)).toBe(capped)
+    expect(setInputCap(capped, 'i_ore', null).maxInputs).toEqual({ f_water: 0 })
+    expect(capped.baseBus).toEqual(supplied.baseBus)
+    expect(capped.targets).toBe(targets.targets)
+  })
+
+  test('packs and folds clusters, keeping membership valid when recipes are removed', () => {
+    const { graph } = flowProject()
+    const clusters = createCluster([], ['a', 'b', 'a'], ' First steps ')
+    const [cluster] = clusters
+    expect(cluster).toMatchObject({ name: 'First steps', collapsed: true, nodeIds: ['a', 'b'] })
+    expect(createCluster(clusters, ['a', 'c'], 'Overlapping')).toBe(clusters)
+    expect(createCluster(clusters, ['c'], 'Too small')).toBe(clusters)
+    const renamed = renameCluster(clusters, cluster.id, 'Preparation')
+    const expanded = toggleClusterCollapsed(renamed, cluster.id)
+    expect(expanded[0]).toEqual({ ...cluster, name: 'Preparation', collapsed: false })
+    expect(dissolveCluster(expanded, cluster.id)).toEqual([])
+    const pruned = removeNodes(graph, expanded, ['a'])
+    expect(pruned.graph.nodes.map(node => node.id)).toEqual(['b', 'c'])
+    expect(pruned.clusters[0].nodeIds).toEqual(['b'])
+    expect(removeNodes(pruned.graph, pruned.clusters, ['b']).clusters).toEqual([])
+    expect(graph.nodes).toHaveLength(3)
+  })
+
+  test('round-trips the project without trusting the exported solution and rejects invalid graphs', () => {
+    const project = flowProject()
+    const valid = {
+      ...project, linkedTarget: true, clusters: createCluster([], ['a', 'b'], 'Production'),
+      positions: { a: { x: 8, y: -32 } }, checkedRaw: ['i_ore'],
+      graph: {
+        ...project.graph, maxTotalEu: 8192, maxInputs: { i_ore: 0 },
+        nodes: [{ ...flowRecipes[0], machine: { voltageTier: 'HV' as const }, choiceMap: { 0: 'i_ore' } }, ...flowRecipes.slice(1)],
+      },
+    }
+    const exported = exportProjectJson(valid, flowFixture().solution)
+    expect(JSON.parse(exported)).toMatchObject({ version: 1, solution: { status: 'optimal' } })
+    expect(parseImportedProject(exported)).toEqual(valid)
+    expect(parseImportedProject(valid)).toEqual(valid)
+    expect(parseImportedProject({ version: 1, project: valid, solution: { ignored: true } })).toEqual(valid)
+    const invalid = [
+      '{', [], null, { version: 2, project: valid }, { version: 1, project: valid, solution: 'invalid' },
+      { ...valid, positions: { a: { x: Infinity, y: 12 } } },
+      { ...valid, clusters: [{ ...valid.clusters[0], nodeIds: ['unknown'] }] },
+      { ...valid, clusters: [...valid.clusters, { ...valid.clusters[0], id: 'other', nodeIds: ['b', 'c'] }] },
+      { ...valid, graph: { ...valid.graph, targets: [{ entityId: 'i_target', amount: 0 }] } },
+      { ...valid, graph: { ...valid.graph, nodes: [flowRecipes[0], flowRecipes[0]] } },
+      { ...valid, graph: { ...valid.graph, nodes: [{ ...flowRecipes[0], machine: { voltageTier: 'wrong' } }] } },
+      { ...valid, graph: { ...valid.graph, maxInputs: { i_ore: -1 } } },
+    ]
+    for (const entry of invalid) expect(parseImportedProject(entry)).toBeNull()
+  })
+})
+
+function flowFixture() {
+  const graph = { ...flowProject().graph, baseBus: ['i_ore'] }
+  const port = (entityId: string, totalRate: number, slot: number): FlowPort => ({
+    entityId, kind: entityId.startsWith('f_') ? 'fluid' : 'item', totalRate, perRun: totalRate, slot, chance: 10000, probabilistic: false,
+  })
+  const machine = (id: string, exactMachines: number, activeEuPerTick: number, peakEuPerTick: number,
+    inputs: FlowPort[], outputs: FlowPort[]): FlowNodeResult => ({
+    id, recipeId: `r_${id}`, categoryId: 'fixture', adapter: 'gt5u', runs: 1, runsPerSec: 1,
+    exactMachines, ceilMachines: Math.ceil(exactMachines), activeEuPerTick, peakEuPerTick, ampsNeeded: 1,
+    totalTicks: 20, totalEu: 640, probabilistic: false, inputs, outputs,
+    overclock: {
+      preset: 'singleblock', voltageTier: 'LV', machineVoltage: 32, amperage: 1, ocMode: 'standard', maxParallel: 1,
+      actualParallel: 1, tiersAbove: 0, overclocks: 0, euPerTick: 32, durationTicks: 20, subTickBatch: 1, runsPerSec1: 1,
+      hasDuration: true,
+    },
+  })
+  const edge = (fromNodeId: string, toNodeId: string, entityId: string, amount: number, isCycle = false): FlowEdge => ({
+    id: `${fromNodeId}-${toNodeId}`, fromNodeId, toNodeId, entityId, amount,
+    kind: entityId.startsWith('f_') ? 'fluid' : 'item', isCycle, probabilistic: false,
+  })
+  const solution: FlowResult = {
+    status: 'optimal', mode: 'rate', timeUnit: 's', objective: 'min_eu', achievedScale: 1, targets: graph.targets,
+    nodes: [
+      machine('a', 1.25, 30, 40, [port('i_ore', 2, 0), port('f_coolant', 1, 1), port('f_recycle', 1, 2)],
+        [port('f_intermediate', 2, 0), port('i_product', 2, 1)]),
+      machine('b', 2.5, 40, 60, [port('i_ore', 3, 0), port('f_intermediate', 2, 1)],
+        [port('f_recycle', 1, 0), port('i_product', 3, 1), port('i_scrap', 1, 2)]),
+      machine('c', 1, 16, 16, [port('i_product', 5, 0), port('f_coolant', 1, 1)], [port('i_target', 1, 0)]),
+    ],
+    edges: [edge('a', 'b', 'f_intermediate', 2, true), edge('b', 'a', 'f_recycle', 1, true),
+      edge('a', 'c', 'i_product', 2), edge('b', 'c', 'i_product', 3)],
+    rawInputs: [
+      { entityId: 'i_ore', kind: 'item', amount: 5, source: 'base_bus', recycledAmount: 0 },
+      { entityId: 'f_coolant', kind: 'fluid', amount: 2, source: 'open_port', recycledAmount: 0 },
+    ],
+    catalysts: [], startupSeeds: [], byproducts: [{ entityId: 'i_scrap', kind: 'item', amount: 1, recycledAmount: 0 }],
+    cycles: [{ index: 0, nodeIds: ['a', 'b'], edgeIds: ['a-b', 'b-a'], entities: ['f_intermediate', 'f_recycle'] }],
+    machines: [], energy: { activeEuPerTick: 86, peakEuPerTick: 116, totalEu: 0, byTier: [] }, diagnostics: [], entities: {},
+  }
+  return { graph, solution }
+}
+
+describe('NeoFlow layout', () => {
+  test('lays out Tarjan components between input and output terminals with distinct bypass and cycle rails', () => {
+    const { graph, solution } = flowFixture()
+    const unmarked = { ...solution, cycles: [], edges: solution.edges.map(edge => ({ ...edge, isCycle: false })) }
+    const positions = { a: { x: 384, y: 96 } }
+    const projected = projectGraph(graph, unmarked, [], positions)
+    const { nodes, edges } = projected
+    const byId = new Map(nodes.map(node => [node.id, node]))
+    expect(nodes.map(({ kind, column }) => [kind, column])).toEqual([
+      ['bus', 0], ['open_raw', 0], ['recipe', 1], ['recipe', 1], ['recipe', 2], ['target', 3], ['byproduct', 3],
+    ])
+    expect(byId.get('a')).toMatchObject({ ...positions.a, inCycle: true })
+    expect(byId.get('b')).toMatchObject({ inCycle: true })
+    expect(nodes.find(node => node.kind === 'bus')?.outputs[0]).toMatchObject({ source: 'base_bus', amount: 5 })
+    expect(nodes.find(node => node.kind === 'open_raw')?.outputs[0]).toMatchObject({ source: 'open_port', kind: 'fluid' })
+    expect(nodes.find(node => node.kind === 'target')?.inputs[0]).toMatchObject({ entityId: 'i_target', amount: 1 })
+    const top = Math.min(...nodes.map(node => node.y))
+    const bottom = Math.max(...nodes.map(node => node.y + node.height))
+    expect(edges.find(edge => edge.entityId === 'f_coolant' && edge.toNodeId === 'c')?.bounds.minY).toBeLessThan(top)
+    const feedback = edges.find(edge => edge.id === 'b-a')!
+    expect(feedback.isCycle).toBe(true)
+    expect(feedback.path).toContain(' Q ')
+    expect(feedback.bounds.maxY).toBeGreaterThan(bottom)
+    expect(projectGraph({ ...graph, nodes: [...graph.nodes].reverse() }, {
+      ...unmarked, nodes: [...unmarked.nodes].reverse(), edges: [...unmarked.edges].reverse(),
+    }, [], positions)).toEqual(projected)
+  })
+
+  test('folds internal edges while aggregating net external ports, energy and machine counts', () => {
+    const { graph, solution } = flowFixture()
+    const clusters = [{ id: 'packed', name: 'Mixing loop', nodeIds: ['a', 'b'], collapsed: true }]
+    const { nodes, edges } = projectGraph(graph, { ...solution, cycles: [] }, clusters)
+    const packed = nodes.find(node => node.id === 'packed')!
+    expect(packed).toMatchObject({
+      kind: 'cluster', column: 1, exactMachines: 3.75, ceilMachines: 5, activeEuPerTick: 70, peakEuPerTick: 100, inCycle: true,
+    })
+    expect(packed.inputs.map(({ entityId, amount }) => [entityId, amount])).toEqual([['f_coolant', 1], ['i_ore', 5]])
+    expect(packed.outputs.map(({ entityId, amount }) => [entityId, amount])).toEqual([['i_product', 5], ['i_scrap', 1]])
+    expect(nodes.some(node => ['a', 'b'].includes(node.id))).toBe(false)
+    expect(edges.some(edge => ['f_intermediate', 'f_recycle'].includes(edge.entityId))).toBe(false)
+    const links = edges.filter(edge => edge.fromNodeId === 'packed' && edge.toNodeId === 'c')
+    expect(links).toHaveLength(1)
+    expect(links[0]).toMatchObject({ entityId: 'i_product', amount: 5 })
+    expect(projectGraph(graph, solution, toggleClusterCollapsed(clusters, 'packed')).nodes.map(node => node.id))
+      .toEqual(expect.arrayContaining(['a', 'b']))
+    expect(graph.nodes).toHaveLength(3)
+  })
+
+  test('shows an unsolved target and fits both cards and wire bounds within zoom limits', () => {
+    const graph: FlowRequest = { nodes: [], targets: [{ entityId: 'f_steam', amount: 1000 }] }
+    expect(projectGraph(graph, undefined, []).nodes).toMatchObject([
+      { kind: 'target', column: 1, inputs: [{ entityId: 'f_steam', kind: 'fluid', amount: 1000 }] },
+    ])
+    const card = [{ x: 100, y: 0, width: 200, height: 100 }]
+    const rails = [{ bounds: { minX: 0, maxX: 400, minY: -60, maxY: 140 } }]
+    expect(computeFitViewport(card, rails, 264, 264)).toEqual({ scale: 0.5, panX: 32, panY: 112 })
+    expect(computeFitViewport(card, [], 1000, 1000).scale).toBe(1.05)
+    expect(computeFitViewport(card, rails, 80, 80).scale).toBe(0.35)
+    expect(computeFitViewport([], [], 100, 100)).toEqual({ scale: 1, panX: 0, panY: 0 })
+    expect(computeFitViewport(card, [], 0, 100)).toEqual({ scale: 1, panX: 0, panY: 0 })
+  })
+})
+
+describe('NeoFlow Studio rendering', () => {
+  test.each([
+    ['en_US', 'Back to Catalog', 'Add Target', 'Continuous Rate', 'Objective', 'Maximize Target', 'Max Total EU', 'Inspector'],
+    ['zh_CN', '返回图鉴', '添加目标', '稳态产率', '优化目标', '最大化目标产量', '总功耗上限', '检查器'],
+  ])('renders saved projects and solver controls in %s', (lang, back, addTarget, rate, objective, maxTarget, power, inspector) => {
+    stubFlowStorage()
+    const project = flowProject()
+    const active = {
+      ...project, graph: { ...project.graph, objective: 'max_target' as const, maxTotalEu: 8192 },
+    }
+    saveStudioProjects({ projects: [createEmptyProject('Backup line', lang), active], activeId: active.id })
+    const html = renderWorkbench(createElement(PlannerView, { dark: true, setDark: vi.fn() }), lang, '/plan')
+    for (const text of [back, addTarget, rate, objective, maxTarget, power, inspector, 'NeoFlow Studio', 'Backup line', active.name]) {
+      expect(html).toContain(text)
+    }
+    for (const className of ['flow-studio', 'flow-studio-bar', 'flow-project-tabs', 'flow-param-bar', 'flow-param-readout',
+      'flow-power-cap', 'flow-workspace', 'flow-stage', 'flow-inspector', 'flow-balance-drawer']) {
+      expect(html).toContain(`class="${className}"`)
+    }
+    expect(html).toContain(`href="/?lang=${lang}"`)
+    expect(html).toContain('aria-current="true"')
+    expect(html).toContain('value="8192"')
+    expect(html).toContain(`aria-label="${t(lang, 'theme')}"`)
+  })
+
+  test('App renders the studio directly on /plan; the catalog shell stays on the home route', () => {
+    const plan = renderWorkbench(createElement(App), 'en_US', '/plan?target=f_steam')
+    expect(plan).toContain('class="flow-studio"')
+    expect(plan).toContain('class="flow-inspector"')
+    expect(plan).not.toMatch(/class="(?:workspace|status-bar|mobile-bar)\b/)
+    expect(plan).not.toContain('class="flow-power-cap"')
+    const home = renderWorkbench(createElement(App), 'en_US')
+    expect(home).toContain('class="workspace"')
+    expect(home).not.toContain('class="flow-studio"')
   })
 })
 

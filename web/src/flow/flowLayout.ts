@@ -1,8 +1,8 @@
 import type { FlowEdge, FlowPort, FlowRequest, FlowResult, MaterialFlow } from '../api/types'
 import type { CanvasViewport, ClusterDef, NodePos, ProjectedGraph, VisualEdge, VisualNode, VisualPort, WireBounds } from './types'
 
-const cardWidth = 256
-const columnPitch = 364
+const cardWidth = 288
+const columnPitch = 396
 const rowGap = 40
 const firstRow = 64
 const portHeight = 24
@@ -386,7 +386,7 @@ export function projectGraph(
   if (targets.length) {
     const inputs: VisualPort[] = targets.map(target => ({
       entityId: target.entityId, amount: target.amount, probabilistic: false,
-      kind: solution?.entities?.[target.entityId]?.kind ?? 'item',
+      kind: solution?.entities?.[target.entityId]?.kind ?? (target.entityId.startsWith('f_') ? 'fluid' : 'item'),
     }))
     terminals.push(makeNode(visualId('terminal:target'), 'target', {
       column: 1, inputs,
