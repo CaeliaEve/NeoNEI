@@ -45,14 +45,16 @@ type LPResult struct {
 }
 
 const (
-	lpEps         = 1e-9
-	lpRatioTieEps = 1e-11
-	lpDefaultIter = 10_000
+	lpEps       = 1e-9
+	lpMaxPivots = 10_000
 )
 
 // SolveLP minimizes Cost^T * x subject to Rows and x >= 0 using Two-Phase Simplex with Bland's rule.
 func SolveLP(lp LinearProgram) LPResult {
 	n := lp.NumVars
+	if n < 0 {
+		return LPResult{Status: LPInfeasible}
+	}
 	m := len(lp.Rows)
 	if n == 0 {
 		for _, row := range lp.Rows {
@@ -76,8 +78,8 @@ func SolveLP(lp LinearProgram) LPResult {
 	}
 
 	maxIter := lp.MaxIterations
-	if maxIter <= 0 {
-		maxIter = lpDefaultIter
+	if maxIter <= 0 || maxIter > lpMaxPivots {
+		maxIter = lpMaxPivots
 	}
 
 	// Canonicalize rows so RHS >= 0 and count slack/surplus/artificial columns.
@@ -116,6 +118,8 @@ func SolveLP(lp LinearProgram) LPResult {
 			numArtificial++
 		case LPEq:
 			numArtificial++
+		default:
+			return LPResult{Status: LPInfeasible}
 		}
 	}
 
@@ -162,6 +166,7 @@ func SolveLP(lp LinearProgram) LPResult {
 		}
 	}
 
+	totalIters := 0
 	pivot := func(leave, enter, numCols int) {
 		p := tab[leave][enter]
 		invP := 1.0 / p
@@ -177,7 +182,7 @@ func SolveLP(lp LinearProgram) LPResult {
 				continue
 			}
 			factor := tab[r][enter]
-			if math.Abs(factor) <= 1e-15 {
+			if factor == 0 {
 				continue
 			}
 			trow := tab[r]
@@ -188,11 +193,11 @@ func SolveLP(lp LinearProgram) LPResult {
 			trow[enter] = 0.0
 		}
 		basis[leave] = enter
+		totalIters++
 	}
 
-	totalIters := 0
 	runSimplex := func(numCols int) LPStatus {
-		for totalIters < maxIter {
+		for {
 			// Bland's rule: first column with reduced cost < -lpEps enters.
 			enter := -1
 			for j := 0; j < numCols; j++ {
@@ -217,12 +222,11 @@ func SolveLP(lp LinearProgram) LPResult {
 					continue
 				}
 				rhs := tab[i][rhsCol]
-				if rhs < 0 && rhs > -lpEps {
+				if rhs < 0 && rhs >= -lpEps {
 					rhs = 0
 				}
 				ratio := rhs / a
-				if leave == -1 || ratio < bestRatio-lpRatioTieEps ||
-					(math.Abs(ratio-bestRatio) <= lpRatioTieEps && basis[i] < basis[leave]) {
+				if leave == -1 || ratio < bestRatio || (ratio == bestRatio && basis[i] < basis[leave]) {
 					leave = i
 					bestRatio = ratio
 				}
@@ -230,10 +234,11 @@ func SolveLP(lp LinearProgram) LPResult {
 			if leave == -1 {
 				return LPUnbounded
 			}
+			if totalIters == maxIter {
+				return LPIterLimit
+			}
 			pivot(leave, enter, numCols)
-			totalIters++
 		}
-		return LPIterLimit
 	}
 
 	// Phase I: minimize sum of artificial variables.
@@ -253,8 +258,15 @@ func SolveLP(lp LinearProgram) LPResult {
 		if status != LPOptimal {
 			return LPResult{Status: status, Iterations: totalIters}
 		}
-		if -tab[m][rhsCol] > 1e-6 {
-			return LPResult{Status: LPInfeasible, Iterations: totalIters}
+		// Read the remaining artificial values directly to avoid cancellation
+		// in the Phase I objective after pivoting.
+		for i, b := range basis {
+			if b >= firstArt {
+				if math.Abs(tab[i][rhsCol]) > lpEps {
+					return LPResult{Status: LPInfeasible, Iterations: totalIters}
+				}
+				tab[i][rhsCol] = 0
+			}
 		}
 		// Drive any remaining degenerate artificial variables out of the basis.
 		for i := 0; i < m; i++ {
@@ -270,6 +282,9 @@ func SolveLP(lp LinearProgram) LPResult {
 				}
 			}
 			if pivotCol >= 0 {
+				if totalIters == maxIter {
+					return LPResult{Status: LPIterLimit, Iterations: totalIters}
+				}
 				pivot(i, pivotCol, firstArt)
 			} else {
 				// Redundant 0 == 0 row.
@@ -307,7 +322,7 @@ func SolveLP(lp LinearProgram) LPResult {
 	for i := 0; i < m; i++ {
 		if active[i] && basis[i] < n {
 			val := tab[i][rhsCol]
-			if val < 0 && val > -1e-7 {
+			if val < 0 && val >= -lpEps {
 				val = 0
 			}
 			x[basis[i]] = val

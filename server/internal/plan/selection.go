@@ -1,8 +1,11 @@
+// Package plan solves production flows from a read-only recipe catalog.
 package plan
 
 import (
 	"cmp"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -10,8 +13,36 @@ import (
 	"github.com/CaeliaEve/NeoNEI/server/internal/store"
 )
 
-// tiers preserves the legacy planner's name for the shared voltage table.
-var tiers = VoltageTiers
+type catalog interface {
+	EntityKinds([]string) (map[string]string, error)
+	ProducingRecipeMetadata(string, []string, []string) ([]store.RecipeMetadata, error)
+	RecipeSummaries([]string) ([]store.RecipeSummary, error)
+	GetRecipeSummary(string) (store.RecipeSummary, error)
+	Hydrate(map[string]string, string) (map[string]store.ItemSummary, error)
+}
+
+var ErrInvalid = errors.New("invalid plan request")
+
+func invalid(message string, args ...any) error {
+	return fmt.Errorf("%w: %s", ErrInvalid, fmt.Sprintf(message, args...))
+}
+
+func set(ids []string) map[string]bool {
+	m := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		m[id] = true
+	}
+	return m
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for id := range m {
+		keys = append(keys, id)
+	}
+	slices.Sort(keys)
+	return keys
+}
 
 var defaultAdapters = []string{"gt5u", "vanilla_crafting", "tc4", "forestry", "enderio", "botania", "tconstruct",
 	"avaritia", "bloodmagic", "railcraft", "buildcraft", "ae2", "witchery", "generic_nei"}
@@ -42,23 +73,58 @@ type recipeCandidates struct {
 	loaded []store.RecipeSummary
 }
 
-func (s *solver) selectRecipe(id string) (candidate, int, error) {
-	var best candidate
+type selectorConfig struct {
+	excluded, aboveVoltageTiers []string
+	adapters                    map[string]int
+	base                        map[string]bool
+	overrides                   map[string]store.RecipeSummary
+}
+
+type recipeSelector struct {
+	catalog
+	selectorConfig
+	recipes map[string]*recipeCandidates
+	kinds   map[string]string
+}
+
+func newRecipeSelector(db catalog, cfg selectorConfig) *recipeSelector {
+	if len(cfg.adapters) == 0 {
+		cfg.adapters = make(map[string]int, len(defaultAdapters))
+		for i, adapter := range defaultAdapters {
+			cfg.adapters[adapter] = i
+		}
+	}
+	return &recipeSelector{
+		catalog: db, selectorConfig: cfg, recipes: make(map[string]*recipeCandidates), kinds: make(map[string]string),
+	}
+}
+
+func (s *recipeSelector) selectBest(id string, avoid map[string]bool) (candidate, int, error) {
+	ranked, count, err := s.listCandidates(id, 1, avoid)
+	if len(ranked) == 0 {
+		return candidate{}, count, err
+	}
+	return ranked[0], count, err
+}
+
+// listCandidates ranks positive-yield recipes and returns the producer count
+// before yield filtering. A nonpositive limit lists all eligible candidates.
+func (s *recipeSelector) listCandidates(id string, limit int, avoid map[string]bool) ([]candidate, int, error) {
 	if r, override := s.overrides[id]; override {
 		if err := s.loadChoiceKinds([]store.RecipeSummary{r}); err != nil {
-			return best, 0, err
+			return nil, 0, err
 		}
-		best = s.evaluate(r, id)
-		if best.yield <= 0 {
-			return best, 0, invalid("override recipe %q has no positive net yield for %q", r.ID, id)
+		c := s.evaluate(r, id, avoid)
+		if c.yield <= 0 {
+			return nil, 0, invalid("override recipe %q has no positive net yield for %q", r.ID, id)
 		}
-		return best, 1, nil
+		return []candidate{c}, 1, nil
 	}
 	recipes := s.recipes[id]
 	if recipes == nil {
 		meta, err := s.ProducingRecipeMetadata(id, s.excluded, s.aboveVoltageTiers)
 		if err != nil {
-			return best, 0, err
+			return nil, 0, err
 		}
 		recipes = &recipeCandidates{ranked: make([]rankedRecipe, len(meta))}
 		for i, m := range meta {
@@ -69,12 +135,15 @@ func (s *solver) selectRecipe(id string) (candidate, int, error) {
 		})
 		s.recipes[id] = recipes
 	}
+	var ranked []candidate
 	for i, meta := range recipes.ranked {
-		// Assume the next unseen recipe is real and makes a deterministic result.
-		// If it still loses on rank, every remaining recipe loses too. Leave exact
-		// ties in play: their input quality can change the winner.
-		if best.yield > 0 && !best.fake && compareRank(best.rank, best.output, meta.rank, 0) < 0 {
-			break
+		// Even if the next unseen recipe is real and deterministic, strict
+		// rank losses cannot improve the list. Exact ties can on input quality.
+		if limit > 0 && len(ranked) == limit {
+			last := ranked[limit-1]
+			if !last.fake && compareRank(last.rank, last.output, meta.rank, 0) < 0 {
+				break
+			}
 		}
 		if i == len(recipes.loaded) {
 			end := min(i+recipeBatchSize, len(recipes.ranked))
@@ -84,26 +153,37 @@ func (s *solver) selectRecipe(id string) (candidate, int, error) {
 			}
 			batch, err := s.RecipeSummaries(ids)
 			if err != nil {
-				return best, 0, err
+				return nil, 0, err
 			}
 			if err := s.loadChoiceKinds(batch); err != nil {
-				return best, 0, err
+				return nil, 0, err
 			}
 			recipes.loaded = append(recipes.loaded, batch...)
 		}
-		next := s.evaluate(recipes.loaded[i], id)
+		next := s.evaluate(recipes.loaded[i], id, avoid)
 		if next.yield <= 0 {
 			continue
 		}
 		next.rank = meta.rank
-		if best.yield <= 0 || compareCandidates(next, best) < 0 {
-			best = next
+		if limit <= 0 {
+			ranked = append(ranked, next)
+			continue
+		}
+		at, _ := slices.BinarySearchFunc(ranked, next, compareCandidates)
+		if at < limit {
+			ranked = slices.Insert(ranked, at, next)
+			if len(ranked) > limit {
+				ranked = slices.Delete(ranked, limit, len(ranked))
+			}
 		}
 	}
-	return best, len(recipes.ranked), nil
+	if limit <= 0 {
+		slices.SortFunc(ranked, compareCandidates)
+	}
+	return ranked, len(recipes.ranked), nil
 }
 
-func (s *solver) rank(meta store.RecipeMetadata) recipeRank {
+func (s *recipeSelector) rank(meta store.RecipeMetadata) recipeRank {
 	r := recipeRank{adapter: len(s.adapters), tier: -1, order: meta.Order}
 	if rank, ok := s.adapters[meta.Adapter]; ok {
 		r.adapter = rank
@@ -141,7 +221,7 @@ func compareCandidates(a, b candidate) int {
 	return cmp.Or(cmp.Compare(len(a.recipe.Inputs), len(b.recipe.Inputs)), cmp.Compare(a.recipe.ID, b.recipe.ID))
 }
 
-func (s *solver) loadChoiceKinds(recipes []store.RecipeSummary) error {
+func (s *recipeSelector) loadChoiceKinds(recipes []store.RecipeSummary) error {
 	missing := map[string]bool{}
 	for _, r := range recipes {
 		for _, slot := range r.Inputs {
@@ -168,9 +248,9 @@ func (s *solver) loadChoiceKinds(recipes []store.RecipeSummary) error {
 	return nil
 }
 
-func (s *solver) choose(choices []dump.RecipeChoice, target string, maximizeYield bool) (best dump.RecipeChoice) {
+func (s *recipeSelector) choose(choices []dump.RecipeChoice, target string, avoid map[string]bool, maximizeYield bool) (best dump.RecipeChoice) {
 	rank := func(key string) int {
-		if s.ancestors[key] {
+		if avoid[key] {
 			return 3
 		}
 		if s.base[key] {
@@ -200,7 +280,14 @@ func (s *solver) choose(choices []dump.RecipeChoice, target string, maximizeYiel
 	return best
 }
 
-func (s *solver) evaluate(r store.RecipeSummary, id string) candidate {
+func (s *recipeSelector) defaultChoices(r store.RecipeSummary, target string, avoid map[string]bool) ([]dump.RecipeChoice, error) {
+	if err := s.loadChoiceKinds([]store.RecipeSummary{r}); err != nil {
+		return nil, err
+	}
+	return s.evaluate(r, target, avoid).choices, nil
+}
+
+func (s *recipeSelector) evaluate(r store.RecipeSummary, id string, avoid map[string]bool) candidate {
 	c := candidate{recipe: r, choices: make([]dump.RecipeChoice, len(r.Inputs))}
 	var properties struct {
 		Fake bool `json:"fake"`
@@ -219,7 +306,7 @@ func (s *solver) evaluate(r store.RecipeSummary, id string) candidate {
 	evaluateChoices := func(maximizeYield bool) {
 		c.yield, c.output, c.missingInput = outputYield, rank, false
 		for i, slot := range r.Inputs {
-			choice := s.choose(slot.Choices, id, maximizeYield)
+			choice := s.choose(slot.Choices, id, avoid, maximizeYield)
 			c.choices[i] = choice
 			if choice.Key != "" && choice.Consume != "keep" && expected(choice.Amount, choice.Chance) > 0 && s.kinds[choice.Key] == "" {
 				c.missingInput = true

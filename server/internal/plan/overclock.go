@@ -2,6 +2,7 @@ package plan
 
 import (
 	"encoding/json"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -384,13 +385,13 @@ func CalculateOverclock(recipe RecipePhysics, cfg MachineConfig) OverclockResult
 	recipeEUt := float64(recipe.EUPerTick) * float64(max(1, recipe.RecipeAmperage))
 	heatSurplus := max(0, effHeat-recipe.RecipeHeat)
 	heatDiscountMult := 1.0
-	if p.HeatDiscount && recipe.RecipeHeat > 0 && heatSurplus >= 900 {
+	if p.HeatDiscount && recipe.RecipeHeat > 0 {
 		heatDiscountMult = math.Pow(0.95, float64(heatSurplus/900))
 	}
 	singleParallelEUt := recipeEUt * p.EutDiscount * heatDiscountMult
 	maxAvailableEUt := float64(voltage) * float64(amps)
 
-	if recipeEUt > 0 && singleParallelEUt > maxAvailableEUt+1e-9 {
+	if recipeEUt > 0 && singleParallelEUt > maxAvailableEUt {
 		out.Underpowered = true
 		out.TiersAbove = -1
 		out.ActualParallel = 1
@@ -401,28 +402,14 @@ func CalculateOverclock(recipe RecipePhysics, cfg MachineConfig) OverclockResult
 	}
 
 	if singleParallelEUt > 0 {
-		fit := int(math.Floor((maxAvailableEUt + 1e-9) / singleParallelEUt))
-		if fit < 1 {
-			fit = 1
-		}
-		if fit < out.ActualParallel {
-			out.ActualParallel = fit
+		fit := math.Floor(maxAvailableEUt / singleParallelEUt)
+		if fit < float64(out.ActualParallel) {
+			out.ActualParallel = max(1, int(fit))
 		}
 	}
 
 	effectiveRecipeEUt := singleParallelEUt * float64(out.ActualParallel)
 	durationModifier := 1.0 / p.SpeedMultiplier
-
-	if p.OCMode == "none" || recipeEUt <= 0 {
-		out.EUPerTick = int64(math.Ceil(effectiveRecipeEUt))
-		rawTicks := float64(recipe.BaseDurationTicks) * durationModifier
-		out.DurationTicks = max(int64(1), int64(math.Ceil(rawTicks-1e-9)))
-		if rawTicks < 1.0 && p.AllowSubTick && rawTicks > 0 {
-			out.SubTickBatch = 1.0 / rawTicks
-		}
-		out.RunsPerSec1 = 20.0 * float64(out.ActualParallel) * out.SubTickBatch / float64(out.DurationTicks)
-		return out
-	}
 
 	usedAmps := amps
 	if !p.AmperageOC {
@@ -433,22 +420,26 @@ func CalculateOverclock(recipe RecipePhysics, cfg MachineConfig) OverclockResult
 	// GTNH OverclockCalculator.getTiersAbove: floor(log4(round(machineEUt*100) / max(3200, round(effectiveRecipeEUt*100))))
 	num := math.Round(machineEUt * 100.0)
 	den := math.Max(3200.0, math.Round(effectiveRecipeEUt*100.0))
-	tiersAbove := int(math.Floor(math.Log(num/den) / math.Log(4.0)))
-	out.TiersAbove = tiersAbove
+	_, exp := math.Frexp(num / den)
+	out.TiersAbove = (exp - 1) >> 1 // floor(log4(ratio)), including exact powers of four
 
-	overclocks := max(0, tiersAbove)
-	if !p.AmperageOC && recipeEUt > 0 {
+	if p.OCMode == "none" || recipeEUt <= 0 {
+		out.EUPerTick = int64(math.Ceil(effectiveRecipeEUt))
+		out.DurationTicks = max(int64(1), int64(math.Ceil(float64(recipe.BaseDurationTicks)*durationModifier)))
+		out.RunsPerSec1 = 20.0 * float64(out.ActualParallel) / float64(out.DurationTicks)
+		return out
+	}
+
+	overclocks := max(0, out.TiersAbove)
+	if !p.AmperageOC {
 		machineTierIdx := max(1, log4Ceil(float64(voltage)/8.0))
 		recipeTierIdx := max(1, log4Ceil(recipeEUt/8.0))
-		tierCap := max(0, machineTierIdx-recipeTierIdx)
-		if overclocks > tierCap {
-			overclocks = tierCap
-		}
+		overclocks = min(overclocks, max(0, machineTierIdx-recipeTierIdx))
 	}
 	out.Overclocks = overclocks
 
 	perfectHeatOCs := 0
-	if p.HeatOC && recipe.RecipeHeat > 0 && heatSurplus >= 1800 {
+	if p.HeatOC && recipe.RecipeHeat > 0 {
 		perfectHeatOCs = min(overclocks, heatSurplus/1800)
 	}
 	regularOCs := overclocks - perfectHeatOCs
@@ -458,16 +449,12 @@ func CalculateOverclock(recipe RecipePhysics, cfg MachineConfig) OverclockResult
 	if p.OCMode == "perfect" {
 		durDec = 4.0
 	}
-	out.EUPerTick = int64(math.Ceil(effectiveRecipeEUt*math.Pow(4.0, float64(overclocks)) - 1e-9))
+	out.EUPerTick = int64(math.Ceil(effectiveRecipeEUt * math.Pow(4.0, float64(overclocks))))
 	rawTicks := (float64(recipe.BaseDurationTicks) * durationModifier) /
 		(math.Pow(4.0, float64(perfectHeatOCs)) * math.Pow(durDec, float64(regularOCs)))
-	if rawTicks < 1.0 {
-		out.DurationTicks = 1
-		if p.AllowSubTick && rawTicks > 0 {
-			out.SubTickBatch = 1.0 / rawTicks
-		}
-	} else {
-		out.DurationTicks = max(int64(1), int64(math.Floor(rawTicks+1e-9)))
+	out.DurationTicks = max(int64(1), int64(math.Floor(rawTicks)))
+	if rawTicks > 0 && rawTicks < 1 && p.AllowSubTick {
+		out.SubTickBatch = 1 / rawTicks
 	}
 	out.RunsPerSec1 = 20.0 * float64(out.ActualParallel) * out.SubTickBatch / float64(out.DurationTicks)
 	return out
@@ -477,7 +464,12 @@ func log4Ceil(v float64) int {
 	if v <= 1.0 {
 		return 0
 	}
-	return int(math.Ceil(math.Log(v)/math.Log(4.0) - 1e-9))
+	fraction, exp := math.Frexp(v)
+	floor := (exp - 1) >> 1
+	if exp%2 == 1 && fraction == 0.5 {
+		return floor
+	}
+	return floor + 1
 }
 
 // EraBaseBusPreset defines an era-curated base supply list.
@@ -494,13 +486,18 @@ type eraBusSpec struct {
 	keys                     []string
 }
 
+const (
+	steelIngotKey = "gregtech:gt.metaitem.01@11305"
+	steelDustKey  = "gregtech:gt.metaitem.01@2305"
+)
+
 var eraBusSpecs = []eraBusSpec{
 	{
 		id: "lv", tier: "LV", nameEN: "LV Base Bus", nameZH: "LV 基础母线",
 		keys: []string{
 			"fluid:water", "fluid:air", "fluid:steam",
 			"minecraft:cobblestone@0", "minecraft:sand@0", "minecraft:coal@0",
-			"minecraft:iron_ingot@0", "minecraft:gold_ingot@0", "minecraft:redstone@0", "minecraft:clay_ball@0",
+			"minecraft:iron_ingot@0", "minecraft:gold_ingot@0", "minecraft:redstone@0", "minecraft:clay_ball@0", steelIngotKey,
 		},
 	},
 	{
@@ -509,6 +506,7 @@ var eraBusSpecs = []eraBusSpec{
 			"fluid:water", "fluid:air", "fluid:oxygen", "fluid:hydrogen", "fluid:nitrogen", "fluid:oil", "fluid:methane",
 			"minecraft:cobblestone@0", "minecraft:sand@0", "minecraft:coal@0",
 			"minecraft:iron_ingot@0", "minecraft:gold_ingot@0", "minecraft:redstone@0", "minecraft:diamond@0", "minecraft:glowstone_dust@0",
+			steelIngotKey, steelDustKey,
 		},
 	},
 	{
@@ -521,6 +519,15 @@ var eraBusSpecs = []eraBusSpec{
 		},
 	},
 	{
+		id: "ev", tier: "EV", nameEN: "EV Refinery Bus", nameZH: "EV 精炼母线",
+		keys: []string{
+			"fluid:water", "fluid:ic2distilledwater", "fluid:oxygen", "fluid:hydrogen", "fluid:nitrogen",
+			"fluid:chlorine", "fluid:fluorine", "fluid:ethylene", "fluid:methane", "fluid:sulfuricacid",
+			"fluid:hydrochloricacid_gt5u", "fluid:lubricant", "fluid:oil", "fluid:ammonia",
+			"minecraft:iron_ingot@0", "minecraft:gold_ingot@0", "minecraft:redstone@0", steelIngotKey, steelDustKey,
+		},
+	},
+	{
 		id: "iv", tier: "IV", nameEN: "IV Industrial Bus", nameZH: "IV 工业母线",
 		keys: []string{
 			"fluid:water", "fluid:ic2distilledwater", "fluid:air", "fluid:liquidair", "fluid:oxygen", "fluid:hydrogen",
@@ -528,6 +535,24 @@ var eraBusSpecs = []eraBusSpec{
 			"fluid:ethylene", "fluid:methane", "fluid:sulfuricacid", "fluid:hydrochloricacid_gt5u", "fluid:lubricant",
 			"fluid:argon", "fluid:helium", "fluid:molten.polytetrafluoroethylene",
 			"minecraft:coal@0", "minecraft:iron_ingot@0", "minecraft:gold_ingot@0", "minecraft:redstone@0", "minecraft:diamond@0",
+		},
+	},
+	{
+		id: "luv", tier: "LuV", nameEN: "LuV Chemical Bus", nameZH: "LuV 化工母线",
+		keys: []string{
+			"fluid:water", "fluid:ic2distilledwater", "fluid:liquidair", "fluid:oxygen", "fluid:hydrogen", "fluid:nitrogen",
+			"fluid:chlorine", "fluid:fluorine", "fluid:ammonia", "fluid:nitricacid", "fluid:sulfuricacid",
+			"fluid:hydrochloricacid_gt5u", "fluid:argon", "fluid:helium", "fluid:molten.polytetrafluoroethylene",
+			"minecraft:iron_ingot@0", "minecraft:gold_ingot@0", "minecraft:redstone@0", steelIngotKey, steelDustKey,
+		},
+	},
+	{
+		id: "zpm", tier: "ZPM", nameEN: "ZPM Industrial Bus", nameZH: "ZPM 工业母线",
+		keys: []string{
+			"fluid:water", "fluid:ic2distilledwater", "fluid:liquidair", "fluid:oxygen", "fluid:hydrogen", "fluid:nitrogen",
+			"fluid:chlorine", "fluid:fluorine", "fluid:ammonia", "fluid:nitricacid", "fluid:sulfuricacid",
+			"fluid:hydrochloricacid_gt5u", "fluid:argon", "fluid:helium", "fluid:neon", "fluid:krypton", "fluid:xenon",
+			"fluid:molten.polytetrafluoroethylene", "minecraft:iron_ingot@0", "minecraft:gold_ingot@0", steelIngotKey, steelDustKey,
 		},
 	},
 }
@@ -553,13 +578,13 @@ type presetCatalog interface {
 
 // Presets builds the full NeoFlow presets response hydrated against the active catalog.
 func Presets(db presetCatalog, lang string) (*PresetsResponse, error) {
-	allKeySet := map[string]bool{}
+	allKeySet := map[string]struct{}{}
 	for _, spec := range eraBusSpecs {
 		for _, k := range spec.keys {
-			allKeySet[k] = true
+			allKeySet[k] = struct{}{}
 		}
 	}
-	keyList := sortedKeys(allKeySet)
+	keyList := slices.Sorted(maps.Keys(allKeySet))
 	resolved, err := db.EntityIDsByKeys(keyList)
 	if err != nil {
 		return nil, err

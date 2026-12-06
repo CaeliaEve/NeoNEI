@@ -1,8 +1,13 @@
 package plan
 
 import (
+	"encoding/json"
+	"maps"
 	"math"
+	"slices"
 	"testing"
+
+	"github.com/CaeliaEve/NeoNEI/server/internal/store"
 )
 
 func almostEqual(a, b, tol float64) bool {
@@ -153,4 +158,126 @@ func TestDefaultPresetForCategory(t *testing.T) {
 	if DefaultPresetForCategory("gt.recipe.assembler") != "singleblock" {
 		t.Fatalf("expected singleblock")
 	}
+}
+
+func TestOverclockModifiersAndAmperage(t *testing.T) {
+	eut, ticks := int64(30), int64(5)
+	recipe := ExtractRecipePhysics(store.RecipeSummary{
+		EUPerTick: &eut, DurationTicks: &ticks,
+		Properties: json.RawMessage(`{"coil_heat":1801,"amperage":2}`),
+	})
+	if recipe.RecipeHeat != 1801 || recipe.RecipeAmperage != 2 || !recipe.HasDuration {
+		t.Fatalf("unexpected recipe physics: %+v", recipe)
+	}
+	// Two recipe amps at 30 EU/t, a 50% EU discount, and 2A LV can run two
+	// parallels at 30 EU/t each. No-OC duration rounds up from 2.5 ticks.
+	res := CalculateOverclock(recipe, MachineConfig{
+		VoltageTier: "LV", Amperage: 2, Parallel: 4, OCMode: "none",
+		SpeedMultiplier: 2, EutDiscount: .5, MachineHeat: 1801,
+	})
+	if res.Underpowered || res.InsufficientHeat || res.ActualParallel != 2 ||
+		res.EUPerTick != 60 || res.DurationTicks != 3 || res.Overclocks != 0 ||
+		!almostEqual(res.RunsPerSec1, 40.0/3, 1e-9) {
+		t.Fatalf("unexpected no-OC result: %+v", res)
+	}
+
+	// On 4A LV, a 32 EU/t recipe can overclock only with amperage OC enabled.
+	recipe = RecipePhysics{EUPerTick: 32, BaseDurationTicks: 10, HasDuration: true}
+	cfg := MachineConfig{VoltageTier: "LV", Amperage: 4}
+	if r := CalculateOverclock(recipe, cfg); r.Overclocks != 0 || r.EUPerTick != 32 {
+		t.Fatalf("amperage OC disabled: %+v", r)
+	}
+	enabled := true
+	cfg.AmperageOC = &enabled
+	if r := CalculateOverclock(recipe, cfg); r.Overclocks != 1 || r.EUPerTick != 128 || r.DurationTicks != 5 {
+		t.Fatalf("amperage OC enabled: %+v", r)
+	}
+
+	// Zero EU/t never overclocks, and all requested parallels fit.
+	free := CalculateOverclock(RecipePhysics{BaseDurationTicks: 1, HasDuration: true},
+		MachineConfig{Preset: "lcr", VoltageTier: "IV", Parallel: 4, SpeedMultiplier: 2})
+	if free.ActualParallel != 4 || free.EUPerTick != 0 || free.Overclocks != 0 || free.DurationTicks != 1 ||
+		free.SubTickBatch != 1 || free.RunsPerSec1 != 80 {
+		t.Fatalf("unexpected zero-EU recipe: %+v", free)
+	}
+}
+
+func TestOverclockEBFHeatThresholds(t *testing.T) {
+	recipe := RecipePhysics{EUPerTick: 480, BaseDurationTicks: 401, RecipeHeat: 1801, HasDuration: true}
+	for _, tc := range []struct {
+		surplus, perfectOCs int
+		eut, ticks          int64
+	}{
+		{899, 0, 1920, 200},
+		{900, 0, 1824, 200},
+		{1799, 0, 1824, 200},
+		{1800, 1, 1733, 100},
+	} {
+		res := CalculateOverclock(recipe, MachineConfig{
+			Preset: "ebf", VoltageTier: "EV", MachineHeat: recipe.RecipeHeat + tc.surplus - 200,
+		})
+		if res.EffectiveHeat != recipe.RecipeHeat+tc.surplus || res.Overclocks != 1 ||
+			res.PerfectHeatOCs != tc.perfectOCs || res.EUPerTick != tc.eut || res.DurationTicks != tc.ticks {
+			t.Errorf("%dK surplus: unexpected overclock result %+v", tc.surplus, res)
+		}
+	}
+	if coil := MinimumCoilForHeat(1901, "HV", true); coil != "cupronickel" {
+		t.Errorf("minimum coil accounting for HV hatch bonus = %q", coil)
+	}
+}
+
+func TestPresetsHydratesCatalogIDs(t *testing.T) {
+	catalog := &testPresetCatalog{t: t}
+	got, err := Presets(catalog, "zh_CN")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Machines) != 7 || len(got.Coils) != 15 || len(got.VoltageTiers) != 15 {
+		t.Fatalf("incomplete preset tables: %+v", got)
+	}
+	var tiers []string
+	for _, bus := range got.BaseBuses {
+		tiers = append(tiers, bus.Tier)
+		if !slices.Contains(bus.EntityIDs, "f_fixture_water") {
+			t.Errorf("%s bus missing resolved water: %v", bus.Tier, bus.EntityIDs)
+		}
+		for _, id := range bus.EntityIDs {
+			if _, ok := got.Entities[id]; !ok {
+				t.Errorf("%s bus has unhydrated ID %q", bus.Tier, id)
+			}
+		}
+	}
+	if !slices.Equal(tiers, []string{"LV", "MV", "HV", "EV", "IV", "LuV", "ZPM"}) {
+		t.Errorf("base bus tiers: %v", tiers)
+	}
+	if !slices.Equal(got.BaseBuses[0].EntityIDs, []string{"f_fixture_water", "i_fixture_iron"}) ||
+		got.Entities["f_fixture_water"].Name != "水" {
+		t.Fatalf("lost localized catalog entries: %+v", got)
+	}
+}
+
+type testPresetCatalog struct{ t *testing.T }
+
+func (c *testPresetCatalog) EntityIDsByKeys(keys []string) (map[string]string, error) {
+	c.t.Helper()
+	known := map[string]string{"fluid:water": "f_fixture_water", "minecraft:iron_ingot@0": "i_fixture_iron"}
+	found := make(map[string]string)
+	for _, key := range keys {
+		if id := known[key]; id != "" {
+			found[key] = id
+		}
+	}
+	return found, nil
+}
+
+func (c *testPresetCatalog) Hydrate(refs map[string]string, lang string) (map[string]store.ItemSummary, error) {
+	c.t.Helper()
+	want := map[string]string{"f_fixture_water": "fluid", "i_fixture_iron": "item"}
+	if lang != "zh_CN" || !maps.Equal(refs, want) {
+		c.t.Fatalf("hydrate called with %v, %q", refs, lang)
+	}
+	return map[string]store.ItemSummary{
+		"f_fixture_water": {ID: "f_fixture_water", Kind: "fluid", Name: "水", Locale: lang},
+		"i_fixture_iron":  {ID: "i_fixture_iron", Kind: "item", Name: "铁锭", Locale: lang},
+	}, nil
 }
