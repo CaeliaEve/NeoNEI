@@ -1022,18 +1022,19 @@ describe('adapter readouts and domain links', () => {
 })
 
 describe('production plan requests', () => {
-  test('keeps recipe overrides and base material IDs independent and can undo either', () => {
+  test('keeps recipe overrides and base bus IDs independent and can undo either', () => {
     const initial = setRecipeOverride(emptyPlanChoices, 'i_steel', 'r_first')
     const chosen = setRecipeOverride(toggleBaseItem(initial, 'i_coal'), 'i_steel', 'r_second')
     const request = makePlanRequest('i_steel', 'zh_CN', { ...defaultPlanOptions, amount: 64, maxVoltageTier: 'HV' }, chosen)
     expect(request).toEqual({
-      target: 'i_steel', lang: 'zh_CN', amount: 64, maxVoltageTier: 'HV', maxDepth: 6, maxNodes: 500,
-      overrides: { i_steel: 'r_second' }, baseItems: ['i_coal'],
+      target: 'i_steel', lang: 'zh_CN', mode: 'rate', timeUnit: 's', objective: 'min_eu',
+      amount: 64, maxVoltageTier: 'HV', maxDepth: 6, maxNodes: 64,
+      overrides: { i_steel: 'r_second' }, baseBus: ['i_coal'],
     })
     const toggled = toggleBaseItem(toggleBaseItem(chosen, 'i_steel'), 'i_coal')
-    expect(setRecipeOverride(toggled, 'i_steel')).toEqual({ overrides: {}, baseItems: ['i_steel'] })
-    expect(initial).toEqual({ overrides: { i_steel: 'r_first' }, baseItems: [] })
-    expect(chosen.baseItems).toEqual(['i_coal'])
+    expect(setRecipeOverride(toggled, 'i_steel')).toEqual({ overrides: {}, baseBus: ['i_steel'] })
+    expect(initial).toEqual({ overrides: { i_steel: 'r_first' }, baseBus: [] })
+    expect(chosen.baseBus).toEqual(['i_coal'])
   })
 
   test('offers only in-tier recipes with a possible positive net yield', () => {

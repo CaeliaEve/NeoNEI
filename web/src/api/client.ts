@@ -1,7 +1,8 @@
 import type {
   CategoryRecipesPage, CategorySummary, Direction, DomainCount, DomainDetail, DomainPage,
+  FlowExpandRequest, FlowExpandResponse, FlowPresetsResponse, FlowRequest, FlowResult,
   GroupPage, GroupSummary, Health, ItemDetail, ItemPage, ItemRecipesPage, ItemSort, Kind,
-  Meta, OrePage, PlanRequest, PlanResult, RecipeDetail, RecipeSpecial, SearchResult, VoltageTier,
+  Meta, OrePage, RecipeDetail, RecipeSpecial, SearchResult, VoltageTier,
 } from './types'
 
 const base = (import.meta.env.VITE_API_BASE ?? '').replace(/\/+$/, '')
@@ -37,9 +38,9 @@ function queryString(query?: Query) {
   return encoded ? `?${encoded}` : ''
 }
 
-async function request<T>(path: string, query?: Query, signal?: AbortSignal, body?: PlanRequest, cache: RequestCache = 'no-cache'): Promise<T> {
+async function request<T>(path: string, query?: Query, signal?: AbortSignal, body?: unknown, cache: RequestCache = 'no-cache'): Promise<T> {
   const response = await fetch(`${base}/api/v1${path}${queryString(query)}`, {
-    cache, signal, ...(body && { method: 'POST', body: JSON.stringify(body), headers: { 'Content-Type': 'application/json' } }),
+    cache, signal, ...(body !== undefined ? { method: 'POST', body: JSON.stringify(body), headers: { 'Content-Type': 'application/json' } } : {}),
   })
   if (!response.ok) {
     const payload = await response.json().catch(() => null)
@@ -74,7 +75,9 @@ export const api = {
     request<DomainPage>(`/domains/${segment(domain)}`, { ...query, icons: 1 }, signal),
   domainRecord: (domain: string, id: string, lang: string, signal?: AbortSignal) =>
     request<DomainDetail>(`/domains/${segment(domain)}/${segment(id)}`, { lang }, signal),
-  plan: (body: PlanRequest, signal?: AbortSignal) => request<PlanResult>('/plan', undefined, signal, body, 'no-store'),
+  flowPresets: (lang: string, signal?: AbortSignal) => request<FlowPresetsResponse>('/flow/presets', { lang }, signal),
+  flowExpand: (body: FlowExpandRequest, signal?: AbortSignal) => request<FlowExpandResponse>('/flow/expand', undefined, signal, body, 'no-store'),
+  flowSolve: (body: FlowRequest, signal?: AbortSignal) => request<FlowResult>('/flow/solve', undefined, signal, body, 'no-store'),
 }
 
 export function pollCatalog(onCatalog: (catalog: Health) => void, onError: (error: unknown) => void, signal: AbortSignal, interval = 5_000) {

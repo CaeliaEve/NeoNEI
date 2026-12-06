@@ -1,6 +1,6 @@
 import { useId, useLayoutEffect, useRef, useState } from 'react'
 import { api } from '../api/client'
-import type { CategorySummary, Entities, PlanNode } from '../api/types'
+import type { CategorySummary, Entities, FlowMode, FlowNodeResult, FlowTimeUnit } from '../api/types'
 import { ItemSlot } from '../components/ItemSlot'
 import { formatAmount } from '../components/ItemSprite'
 import { McText } from '../components/McText'
@@ -16,16 +16,16 @@ export function MachineName({ categoryId, categories }: { categoryId: string; ca
   return <Link className="plan-machine" to={categoryPath(categoryId)}><McText text={categories.get(categoryId)?.name ?? categoryId} /></Link>
 }
 
-function RecipePicker({ node, name, maxTier, close, choose }: {
-  node: PlanNode; name: string; maxTier: PlanOptions['maxVoltageTier']; close: () => void; choose: (recipeId: string) => void
+function RecipePicker({ entityId, recipeId, name, maxTier, close, choose }: {
+  entityId: string; recipeId: string; name: string; maxTier: PlanOptions['maxVoltageTier']; close: () => void; choose: (recipeId: string) => void
 }) {
   const { catalogId, lang, setSlot } = useCatalog()
   const t = useText()
   const [page, setPage] = useState(1)
   const dialog = useRef<HTMLDialogElement>(null)
   const title = useId()
-  const result = useResource(['plan producers', node.entityId, page, lang],
-    signal => api.itemRecipes(node.entityId, { direction: 'produce', page, limit: 12, lang }, signal), catalogId)
+  const result = useResource(['plan producers', entityId, page, lang],
+    signal => api.itemRecipes(entityId, { direction: 'produce', page, limit: 12, lang }, signal), catalogId)
   useLayoutEffect(() => {
     const modal = dialog.current
     modal?.showModal()
@@ -45,8 +45,8 @@ function RecipePicker({ node, name, maxTier, close, choose }: {
       <QueryState result={result}>
         <div className="recipe-list">
           {recipes?.map(recipe => {
-            const current = recipe.id === node.recipeId
-            const usable = hasPositiveYield(recipe, node.entityId)
+            const current = recipe.id === recipeId
+            const usable = hasPositiveYield(recipe, entityId)
             return <div className="plan-recipe-option" key={recipe.id}>
               <RecipeCard category={categories.get(recipe.category)} recipe={recipe} entities={data!.entities} />
               <button type="button" className={`nei-button${current ? ' selected' : ''}`} disabled={current || !usable}
@@ -63,56 +63,66 @@ function RecipePicker({ node, name, maxTier, close, choose }: {
   </dialog>
 }
 
-type TreeContext = {
-  entities: Entities; categories: ReadonlyMap<string, CategorySummary>; choices: PlanChoices
-  maxTier: PlanOptions['maxVoltageTier']; busy: boolean
-  changeRecipe: (id: string, recipeId?: string) => void; toggleBase: (id: string) => void
+export type FlowNodeContext = {
+  entities: Entities
+  categories: ReadonlyMap<string, CategorySummary>
+  choices: PlanChoices
+  mode: FlowMode
+  timeUnit: FlowTimeUnit
+  maxTier: PlanOptions['maxVoltageTier']
+  busy: boolean
+  cyclicNodeIds: ReadonlySet<string>
+  changeRecipe: (id: string, recipeId?: string) => void
+  toggleBase: (id: string) => void
 }
 
-export function PlanTreeNode({ node, tree, depth = 0 }: { node: PlanNode; tree: TreeContext; depth?: number }) {
+export function PlanTreeNode({ node, tree }: { node: FlowNodeResult; tree: FlowNodeContext }) {
   const t = useText()
-  const [open, setOpen] = useState(depth < 2)
   const [pickerOpen, setPickerOpen] = useState(false)
-  const childrenId = useId()
-  const { entities, categories, choices, maxTier, busy, changeRecipe, toggleBase } = tree
-  const { entityId, children } = node
-  const item = refItem(entities, entityId, 'item')
-  const base = choices.baseItems.includes(entityId)
+  const { entities, categories, choices, mode, timeUnit, maxTier, busy, cyclicNodeIds, changeRecipe, toggleBase } = tree
+  const primary = node.outputs[0]
+  const entityId = primary?.entityId ?? node.id
+  const item = refItem(entities, entityId, primary?.kind ?? 'item')
+  const base = choices.baseBus.includes(entityId)
+  const inCycle = cyclicNodeIds.has(node.id)
+  const unitSuffix = mode === 'rate' ? `/${timeUnit}` : ''
+  const oc = node.overclock
   return <li className="plan-node">
     <div className="plan-node-card">
       <div className="plan-node-line">
-        {children.length > 0 && <button className="nei-button mini plan-expand" aria-expanded={open} aria-controls={childrenId}
-          aria-label={t(open ? 'collapse' : 'expand', { name: item.plainName })} onClick={() => setOpen(value => !value)}>
-          {open ? '▾' : '▸'}
-        </button>}
-        <ItemSlot size={28} stacks={[{ item, amount: node.amount }]} />
-        <div className="plan-node-name"><McText text={item.name} /> <b>{formatAmount(node.amount, item.kind)}</b></div>
-        <span className="plan-status" data-status={node.status}>{t(node.status)}</span>
+        <ItemSlot size={28} stacks={[{ item, amount: primary?.totalRate ?? node.runs }]} />
+        <div className="plan-node-name">
+          <McText text={item.name} /> <b>{formatAmount(primary?.totalRate ?? node.runs, item.kind)}{unitSuffix}</b>
+        </div>
+        {inCycle && <span className="plan-status" data-status="cycle">{t('cycle')}</span>}
+        <span className="plan-status" data-status="crafted">{oc.preset}</span>
       </div>
-      {node.recipeId && <div className="plan-node-stats">
-        {node.categoryId && <MachineName categoryId={node.categoryId} categories={categories} />}
-        {node.adapter && <span className="adapter-tag">{node.adapter}</span>}
-        {node.runs !== undefined && <span>{t('runs')}: {number(node.runs)}</span>}
-        {node.voltageTier && <VoltageBadge tier={node.voltageTier} />}
-        {node.euPerTick != null && <span>{number(node.euPerTick)} EU/t
-          {node.durationTicks != null && ` · ${t('totalEu', { amount: number(node.totalEu) })}`}</span>}
-        {node.durationTicks != null && <span>{t('duration')}: {ticks(node.durationTicks, t)} · Σ {ticks(node.totalTicks, t)}</span>}
-      </div>}
-      <div className="plan-node-actions">
-        {node.alternativeCount > 1 && <button className="nei-button mini" disabled={busy} onClick={() => setPickerOpen(true)}>
-          {t('switchRecipe', { count: node.alternativeCount })}
-        </button>}
+      <div className="plan-node-stats">
+        <MachineName categoryId={node.categoryId} categories={categories} />
+        <span className="adapter-tag">{node.adapter}</span>
+        {oc.voltageTier && <VoltageBadge tier={oc.voltageTier} />}
+        {oc.coilTier && <span>{oc.coilTier} ({oc.effectiveHeat}K)</span>}
+        {mode === 'rate' ? <>
+          {node.exactMachines > 0 && <span>{t('exactMachines')}: {number(node.exactMachines)} ({node.ceilMachines})</span>}
+          {node.activeEuPerTick > 0 && <span>{number(node.activeEuPerTick)} / {number(node.peakEuPerTick)} EU/t</span>}
+          <span>{t('runs')}: {number(node.runs)}{unitSuffix}</span>
+        </> : <>
+          <span>{t('runs')}: {number(node.runs)}</span>
+          {node.totalTicks > 0 && <span>{t('duration')}: {ticks(node.totalTicks, t)}</span>}
+          {node.totalEu > 0 && <span>{t('totalEu', { amount: number(node.totalEu) })}</span>}
+        </>}
+      </div>
+      {primary && <div className="plan-node-actions">
+        <button className="nei-button mini" disabled={busy} onClick={() => setPickerOpen(true)}>
+          {t('switchRecipe', { count: '…' })}
+        </button>
         {Object.hasOwn(choices.overrides, entityId) && <button className="nei-button mini" disabled={busy}
           onClick={() => changeRecipe(entityId)}>{t('clearOverride')}</button>}
         <button className={`nei-button mini${base ? ' selected' : ''}`} aria-pressed={base} disabled={busy}
           onClick={() => toggleBase(entityId)}>{t(base ? 'unmarkBase' : 'markBase')}</button>
-      </div>
+      </div>}
     </div>
-    {pickerOpen && <RecipePicker node={node} name={item.plainName} maxTier={maxTier} close={() => setPickerOpen(false)}
-      choose={recipe => changeRecipe(entityId, recipe)} />}
-    {children.length > 0 && <ul className="plan-children" id={childrenId} hidden={!open}>
-      {open && children.map((child, index) =>
-        <PlanTreeNode key={`${child.entityId}:${index}`} node={child} tree={tree} depth={depth + 1} />)}
-    </ul>}
+    {pickerOpen && primary && <RecipePicker entityId={entityId} recipeId={node.recipeId} name={item.plainName} maxTier={maxTier}
+      close={() => setPickerOpen(false)} choose={recipe => changeRecipe(entityId, recipe)} />}
   </li>
 }

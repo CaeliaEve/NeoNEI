@@ -136,40 +136,254 @@ export interface SearchResult {
   domains: Pick<DomainPage, 'total' | 'records'>
 }
 
-export interface PlanRequest {
-  target: string
-  amount?: number
+export type FlowMode = 'rate' | 'batch'
+export type FlowTimeUnit = 't' | 's' | 'm'
+export type FlowObjective = 'min_eu' | 'min_machines' | 'min_raw' | 'max_target'
+
+export interface MachineConfig {
+  preset?: string
+  voltageTier?: VoltageTier | ''
+  amperage?: number
+  ocMode?: 'standard' | 'perfect' | 'none'
+  parallel?: number
+  speedMultiplier?: number
+  eutDiscount?: number
+  coilTier?: string
+  machineHeat?: number
+  heatOC?: boolean
+  heatDiscount?: boolean
+  applyEbfTierHeatBonus?: boolean
+  amperageOC?: boolean
+  allowSubTick?: boolean
+}
+
+export interface OverclockResult {
+  preset: string
+  voltageTier: string
+  machineVoltage: number
+  amperage: number
+  ocMode: string
+  coilTier?: string
+  effectiveHeat?: number
+  recipeHeat?: number
+  maxParallel: number
+  actualParallel: number
+  tiersAbove: number
+  overclocks: number
+  perfectHeatOCs?: number
+  euPerTick: number
+  durationTicks: number
+  subTickBatch: number
+  runsPerSec1: number
+  hasDuration: boolean
+  underpowered?: boolean
+  insufficientHeat?: boolean
+}
+
+export interface FlowTarget { entityId: string; amount: number }
+
+export interface FlowNodeInput {
+  id: string
+  recipeId: string
+  machine: MachineConfig
+  choiceMap?: Record<number, string>
+  pinMachines?: number
+  maxMachines?: number
+}
+
+export interface FlowRequest {
+  mode?: FlowMode
+  timeUnit?: FlowTimeUnit
+  objective?: FlowObjective
   lang?: string
+  targets: FlowTarget[]
+  nodes: FlowNodeInput[]
+  baseBus?: string[]
+  maxTotalEu?: number
+  maxInputs?: Record<string, number>
+}
+
+export interface FlowExpandRequest {
+  mode?: FlowMode
+  timeUnit?: FlowTimeUnit
+  objective?: FlowObjective
+  lang?: string
+  targets?: FlowTarget[]
+  target?: string
+  amount?: number
+  nodes?: FlowNodeInput[]
+  expandEntityId?: string
+  recipeId?: string
+  candidatesOnly?: boolean
+  candidateLimit?: number
   maxDepth?: number | null
   maxNodes?: number | null
   maxVoltageTier?: VoltageTier | ''
+  defaultPreset?: string
+  defaultCoil?: string
   preferAdapters?: string[]
   excludeCategories?: string[]
-  baseItems?: string[]
+  baseBus?: string[]
   overrides?: Record<string, string>
+  maxTotalEu?: number
+  maxInputs?: Record<string, number>
 }
-export interface PlanNode {
+
+export interface FlowPort {
+  slot: number
   entityId: string
-  amount: number
-  status: 'crafted' | 'base' | 'raw' | 'cycle' | 'max_depth' | 'limit'
-  recipeId?: string
-  categoryId?: string
-  adapter?: string
-  runs?: number
-  euPerTick: number | null
-  voltageTier: string | null
-  durationTicks: number | null
+  kind: Kind
+  perRun: number
+  totalRate: number
+  chance: number
+  probabilistic: boolean
+  consume?: string
+}
+
+export interface FlowNodeResult {
+  id: string
+  recipeId: string
+  categoryId: string
+  adapter: string
+  runs: number
+  runsPerSec: number
+  exactMachines: number
+  ceilMachines: number
+  activeEuPerTick: number
+  peakEuPerTick: number
+  ampsNeeded: number
   totalTicks: number
   totalEu: number
-  alternativeCount: number
-  children: PlanNode[]
+  probabilistic: boolean
+  overclock: OverclockResult
+  inputs: FlowPort[]
+  outputs: FlowPort[]
 }
-export interface PlanMaterial { entityId: string; kind: Kind; amount: number }
-export interface PlanMachine {
-  categoryId: string; adapter: string; runs: number; totalTicks: number; totalEu: number; maxVoltageTier: string
+
+export interface FlowEdge {
+  id: string
+  fromNodeId: string
+  toNodeId: string
+  entityId: string
+  kind: Kind
+  amount: number
+  probabilistic: boolean
+  isCycle: boolean
 }
-export interface PlanResult {
-  target: string; amount: number; root: PlanNode; truncated: boolean
-  rawInputs: PlanMaterial[]; catalysts: PlanMaterial[]; byproducts: PlanMaterial[]
-  machines: PlanMachine[]; entities: Entities
+
+export interface MaterialFlow {
+  entityId: string
+  kind: Kind
+  amount: number
+  recycledAmount: number
+  source?: 'base_bus' | 'open_port' | 'deficit' | ''
+}
+
+export interface StartupSeed {
+  entityId: string
+  kind: Kind
+  suggestedSeedAmount: number
+  recycledAmount: number
+  cycleIndex: number
+}
+
+export interface CycleGroup {
+  index: number
+  nodeIds: string[]
+  edgeIds: string[]
+  entities: string[]
+}
+
+export interface MachineSummary {
+  categoryId: string
+  adapter: string
+  preset: string
+  voltageTier: string
+  exactMachines: number
+  ceilMachines: number
+  runs: number
+  activeEuPerTick: number
+  peakEuPerTick: number
+  ampsNeeded: number
+  totalTicks: number
+  totalEu: number
+}
+
+export interface TierEnergySummary {
+  voltageTier: string
+  machineVoltage: number
+  activeEuPerTick: number
+  peakEuPerTick: number
+  ampsNeeded: number
+  ceilMachines: number
+}
+
+export interface EnergySummary {
+  activeEuPerTick: number
+  peakEuPerTick: number
+  totalEu: number
+  byTier: TierEnergySummary[]
+}
+
+export interface FlowDiagnostic {
+  severity: string
+  code: string
+  nodeId?: string
+  entityId?: string
+  message: string
+}
+
+export interface FlowResult {
+  status: string
+  mode: FlowMode
+  timeUnit: FlowTimeUnit
+  objective: FlowObjective
+  achievedScale: number
+  targets: FlowTarget[]
+  nodes: FlowNodeResult[]
+  edges: FlowEdge[]
+  cycles: CycleGroup[]
+  rawInputs: MaterialFlow[]
+  catalysts: MaterialFlow[]
+  byproducts: MaterialFlow[]
+  startupSeeds: StartupSeed[]
+  machines: MachineSummary[]
+  energy: EnergySummary
+  diagnostics: FlowDiagnostic[]
+  entities: Entities
+}
+
+export interface CandidateRecipe {
+  recipeId: string
+  categoryId: string
+  adapter: string
+  netYield: number
+  probabilistic: boolean
+  fake?: boolean
+  voltageTier: string | null
+  euPerTick: number | null
+  durationTicks: number | null
+  overclock: OverclockResult
+  recipe: RecipeSummary
+}
+
+export interface FlowExpandResponse {
+  truncated: boolean
+  graph: FlowRequest
+  solution?: FlowResult
+  candidates?: CandidateRecipe[]
+  totalCandidates?: number
+  entities?: Entities
+}
+
+export interface FlowPresetsResponse {
+  voltageTiers: { tier: VoltageTier; voltage: number }[]
+  coils: { id: string; tier: string; heat: number; nameEn: string; nameZh: string }[]
+  machines: {
+    id: string; nameEn: string; nameZh: string; ocMode: string; parallel: number; amperage: number
+    speedMultiplier: number; eutDiscount: number; heatOC: boolean; heatDiscount: boolean
+    applyEbfTierHeatBonus: boolean; amperageOC: boolean; allowSubTick: boolean
+  }[]
+  baseBuses: { id: string; tier: string; nameEn: string; nameZh: string; entityIds: string[] }[]
+  entities: Entities
 }
