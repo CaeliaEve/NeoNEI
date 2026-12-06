@@ -24,10 +24,19 @@ type tool struct {
 
 func tools(includeExporter bool) []tool {
 	str := schema{Type: "string"}
+	num := schema{Type: "number"}
 	integer := schema{Type: "integer"}
 	list := schema{Type: "array", Items: &str}
 	entity := schema{Type: "string", Description: "Item or fluid ID from catalog search results"}
 	lang := schema{Type: "string", Description: "Locale, e.g. en_US or zh_CN"}
+	targetObj := schema{
+		Type: "object",
+		Properties: map[string]schema{
+			"entityId": entity,
+			"amount":   num,
+		},
+		Required: []string{"entityId", "amount"},
+	}
 	makeTool := func(name, help string, properties map[string]schema, required ...string) tool {
 		return tool{name, help, schema{Type: "object", Properties: properties, Required: required}}
 	}
@@ -42,10 +51,27 @@ func tools(includeExporter bool) []tool {
 				"category": str, "adapter": str, "voltageTier": str, "lang": lang, "page": integer, "limit": integer}, "id"),
 		makeTool("neonei_domain", "List domains, search within a domain, or read a record by its domain and ID.",
 			map[string]schema{"domain": str, "id": str, "q": str, "lang": lang, "page": integer, "limit": integer}),
-		makeTool("neonei_plan", "Plan how to make a target and estimate its inputs, catalysts and byproducts.",
-			map[string]schema{"target": entity, "amount": {Type: "number"}, "lang": lang, "maxDepth": integer,
-				"maxNodes": integer, "maxVoltageTier": str, "preferAdapters": list, "excludeCategories": list,
-				"baseItems": list, "overrides": {Type: "object", Additional: &str}}, "target"),
+		makeTool("neonei_plan", "Plan a GTNH production flow graph with NeoFlow LP conservation, overclocking, recycling loops, and machine/EU budgets.",
+			map[string]schema{
+				"target":            entity,
+				"amount":            num,
+				"targets":           {Type: "array", Items: &targetObj},
+				"mode":              {Type: "string", Enum: []string{"rate", "batch"}},
+				"timeUnit":          {Type: "string", Enum: []string{"t", "s", "m"}},
+				"objective":         {Type: "string", Enum: []string{"min_eu", "min_machines", "min_raw", "max_target"}},
+				"lang":              lang,
+				"maxDepth":          integer,
+				"maxNodes":          integer,
+				"maxVoltageTier":    str,
+				"defaultPreset":     str,
+				"defaultCoil":       str,
+				"preferAdapters":    list,
+				"excludeCategories": list,
+				"baseBus":           list,
+				"overrides":         {Type: "object", Additional: &str},
+				"maxTotalEu":        num,
+				"maxInputs":         {Type: "object", Additional: &num},
+			}),
 	}
 	if includeExporter {
 		all = append(all,
@@ -74,11 +100,20 @@ func (t tool) validate(args map[string]any) error {
 	if t.Name == "neonei_domain" && args["id"] != nil && (args["domain"] == nil || args["domain"] == "") {
 		return fmt.Errorf("domain is required when id is supplied")
 	}
+	if t.Name == "neonei_plan" {
+		target, _ := args["target"].(string)
+		targets, _ := args["targets"].([]any)
+		if target == "" && len(targets) == 0 {
+			return fmt.Errorf("target or targets is required")
+		}
+	}
 	return nil
 }
 
 func (s schema) accepts(value any) bool {
 	switch v := value.(type) {
+	case bool:
+		return s.Type == "boolean"
 	case string:
 		return s.Type == "string" && (s.Enum == nil || slices.Contains(s.Enum, v))
 	case json.Number:
@@ -95,7 +130,24 @@ func (s schema) accepts(value any) bool {
 			return !s.Items.accepts(item)
 		})
 	case map[string]any:
-		if s.Type != "object" || s.Additional == nil {
+		if s.Type != "object" {
+			return false
+		}
+		if s.Properties != nil {
+			for _, req := range s.Required {
+				if val, ok := v[req]; !ok || val == "" {
+					return false
+				}
+			}
+			for key, entry := range v {
+				prop, ok := s.Properties[key]
+				if !ok || !prop.accepts(entry) {
+					return false
+				}
+			}
+			return true
+		}
+		if s.Additional == nil {
 			return false
 		}
 		for _, entry := range v {

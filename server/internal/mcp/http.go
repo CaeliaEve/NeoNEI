@@ -106,7 +106,7 @@ func (b *Bridge) call(ctx context.Context, name string, args map[string]any) cal
 			}
 		}
 	case "neonei_plan":
-		method, path = http.MethodPost, path+"/plan"
+		method, path = http.MethodPost, path+"/flow/expand"
 	case "exporter_status", "exporter_export", "exporter_job":
 		var err error
 		base, token, err = b.exporter()

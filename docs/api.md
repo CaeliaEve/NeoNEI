@@ -24,6 +24,7 @@ The default base URL is `http://127.0.0.1:3002`. All routes are read-only. Use t
 | `/api/v1/domains` | — | `{"domains": [{"domain": "gt_materials", "count": 123}]}`; one entry per populated domain, ordered by `domain ASC` |
 | `/api/v1/domains/{domain}` | `q`, `item`, `lang`, `page`, `limit` | `{domain, total, page, limit, records}` |
 | `/api/v1/domains/{domain}/{id}` | `lang` | Domain record with `data`, `linkedItems`, and `entities` |
+| `/api/v1/flow/presets` | `lang` | NeoFlow voltage tiers, GTNH 2.9.2 heating coil ladder, machine overclock presets, and catalog-hydrated era Base Bus lists |
 | `/assets/atlases/{file}` | — | PNG atlas. Filename must be `atlas-` followed by at least three digits and `.png`, for example `atlas-000.png`. |
 
 - `lang` is a locale such as `en_US` or `zh_CN`. Localized fields fall back to the catalog default, then another available translation, then a name from the dump, registry name, or ID. Domain summaries (also returned in item detail and global search) contain `domain`, `id`, `name`, `plainName` (without Minecraft formatting codes in localized names), `locale`, `tooltip`, and `searchText`. With no translation, both names equal the original dump name, `locale` is `""`, and `tooltip` is `[]`. The domain `data` payload comes from the data export.
@@ -71,34 +72,24 @@ The Space Pump and Gas Siphon appear as separate `gt5u` recipe lookups. They inc
 
 Witchery recipes use `adapter: "witchery"` and set `properties.type` to `oven`, `distillery`, `spinning_wheel`, `kettle`, or `cauldron`. Depending on the machine, properties include altar power, a familiar type or ritual key, a kettle color, and jar and secondary output details. The oven uses its base fume chance; funnels can increase it in game.
 
-## `POST /api/v1/plan`
+## NeoFlow Solver (`GET /api/v1/flow/presets`, `POST /api/v1/flow/expand`, `POST /api/v1/flow/solve`)
 
-Send one JSON object up to 64 KiB. The required `target` is a catalog item or fluid ID; an unknown target returns `404 not_found`. For example:
+NeoFlow replaces the legacy DFS tree planner with a Two-Phase Simplex linear programming flow-graph solver and exact GTNH 2.9.2 overclock physics (`OverclockCalculator`, `HeatingCoilLevel`, `ParallelHelper` parallel clamping, 32 EU/t LV floor, sub-tick throughput).
 
-```json
-{
-  "target": "i_9bbfd975103c8514",
-  "amount": 64,
-  "lang": "zh_CN",
-  "maxDepth": 6,
-  "maxNodes": 500,
-  "maxVoltageTier": "HV",
-  "preferAdapters": ["gt5u", "vanilla_crafting"],
-  "excludeCategories": [],
-  "baseItems": [],
-  "overrides": {}
-}
-```
+- `GET /api/v1/flow/presets?lang=zh_CN` returns `voltageTiers`, `coils`, `machines` (`singleblock`, `lcr`, `ebf`, `mebf`, `distillation_tower`, `assembly_line`, `gtpp_multi`), `baseBuses` (LV–ZPM curated supplies resolved to active catalog IDs), and hydrated `entities`. Uses standard catalog `ETag` caching.
+- `POST /api/v1/flow/expand` accepts one strict JSON object up to `256 KiB` with `Cache-Control: no-store`. It supports:
+  - **Progressive BFS auto-expansion** from `targets` (or shorthand `target` + `amount`) up to `baseBus`, `maxDepth` (`1..12`, default `6`), and `maxNodes` (`1..256`, default `64`), deduplicating by `recipeId` and reusing co-products/container returns already produced in the graph, then immediately solving and returning `{truncated, graph, solution}`.
+  - **Single open-port expansion / candidate preview** when `expandEntityId` is supplied: set `candidatesOnly: true` (with `candidateLimit` `1..100`, default `20`) to list ranked producing recipes with precomputed `overclock` previews and hydrated `entities`, or omit `candidatesOnly` to append `recipeId` (or top-ranked producer) to `nodes` and re-solve.
+- `POST /api/v1/flow/solve` accepts an explicit `FlowRequest` JSON object up to `256 KiB` (`mode`: `"rate"` | `"batch"`, `timeUnit`: `"t"` | `"s"` | `"m"`, `objective`: `"min_eu"` | `"min_machines"` | `"min_raw"` | `"max_target"`, `targets`, `nodes` with per-node `machine`, `choiceMap`, `pinMachines`, `maxMachines`, plus `baseBus`, `maxTotalEu`, `maxInputs`).
+- Returns `{status, mode, timeUnit, objective, achievedScale, targets, nodes, edges, cycles, rawInputs, catalysts, byproducts, startupSeeds, machines, energy, diagnostics, entities}`:
+  - Solves multi-output recipes (e.g. Distillation Tower) and closed chemical recycling loops algebraically; Tarjan SCC marks `edges[].isCycle`, populates `cycles`, and reports `startupSeeds` when a cyclic entity has zero net external makeup.
+  - Non-consumed (`consume: "keep"`) catalysts report `max(1, amount)` separately in `catalysts` and are excluded from consumed flow balance.
+  - `max_target` runs a two-stage lexicographic LP (maximizing uniform target scale `achievedScale` under `maxTotalEu` / `maxInputs` / machine caps, then minimizing EU/waste at the achieved throughput).
+  - Unknown targets or `expandEntityId` return `404 not_found`; invalid fields, unknown recipes/tiers/coils/presets, or bodies over `256 KiB` return `400 invalid_query`.
 
-- `amount` defaults to `1` when omitted or zero. Other values must be positive and at most `1e9`. `maxDepth` defaults to `6` (range `1..12`, with the root at depth 0); `maxNodes` defaults to `500` (range `1..2000`). `maxVoltageTier` is optional and uses the same tier names as `voltageTier`. Recipes without a tier are eligible under a voltage cap.
-- `excludeCategories` and `baseItems` are lists of IDs. A base item is treated as a supplied ingredient. `overrides` maps entity IDs to recipe IDs and bypasses adapter, category, and voltage filters for those entities. An override must produce its entity with positive net yield when used. Invalid fields, values, or overrides return `400 invalid_query`.
-- Recipes that produce a positive net yield are ranked by real before fake (`properties.fake: true`), non-recycling category, adapter preference, deterministic before probabilistic output, lower voltage, and export order. Ties favor primary output over secondary output, recipes whose chosen consumed inputs are all in the catalog, fewer input slots, then recipe ID. The default adapter preference is `gt5u`, `vanilla_crafting`, `tc4`, `forestry`, `enderio`, `botania`, `tconstruct`, `avaritia`, `bloodmagic`, `railcraft`, `buildcraft`, `ae2`, `witchery`, `generic_nei`. When choosing between equivalent inputs, the planner prefers non-cyclic choices, then base items, then catalog entries, with ties resolved by key and input order.
-- The response contains `target`, `amount`, `root`, `truncated`, `rawInputs`, `catalysts`, `byproducts`, `machines`, and `entities`. Tree nodes contain `entityId`, `amount`, `status`, `children`, and `alternativeCount`. The count is the exact number of indexed producing recipes after category and voltage filters, including the selected recipe and any indexed recipes with nonpositive net yield. An override reports `1`; a node that skips recipe search reports `0`. Crafted nodes also include recipe and machine details, `runs`, `totalTicks`, and `totalEu`. Leaves use status `base`, `raw`, `cycle`, `max_depth`, or `limit` and contribute to `rawInputs`. The depth and node limits set `truncated` when reached; once the node evaluation budget is spent, pending requirements appear as `limit` leaves without further expansion.
-- Run counts are fractional expected runs: requested amount divided by probability-weighted output and returns, minus expected consumption of that same entity per run. `rawInputs`, `catalysts`, and `byproducts` are arrays of `{entityId, kind, amount}`. For non-consumed (`consume: "keep"`) catalysts, a zero or negative stack counts as one required unit. This includes GregTech molds and programmed circuits exported with a zero stack. The planner reports the largest required stack for each catalyst and excludes catalysts from consumed inputs. Other outputs and returns are reported separately as byproducts. The estimate does not reuse byproducts as inputs. `machines` groups runs, ticks, energy, and the highest known voltage tier by category and adapter. `entities` maps referenced IDs to localized item or fluid summaries.
+JSON responses use `Content-Type: application/json; charset=utf-8`. The NeoFlow `POST` responses use `Cache-Control: no-store` with no `ETag`; other JSON responses use `Cache-Control: public, max-age=60`. PNG responses use `Content-Type: image/png`, `X-Content-Type-Options: nosniff`, and `Cache-Control: public, max-age=31536000, immutable`. GET responses use the quoted catalog ID as the `ETag`. A matching `If-None-Match` on a valid GET resource returns `304` with no body. Weak tags, comma-separated tags, and `*` are supported. Include a catalog ID query parameter in atlas URLs (for example, `?catalog=<catalogId>`) to avoid reusing a cached atlas after switching snapshots.
 
-JSON responses use `Content-Type: application/json; charset=utf-8`. The plan response uses `Cache-Control: no-store` with no `ETag`; other JSON responses use `Cache-Control: public, max-age=60`. PNG responses use `Content-Type: image/png`, `X-Content-Type-Options: nosniff`, and `Cache-Control: public, max-age=31536000, immutable`. GET responses use the quoted catalog ID as the `ETag`. A matching `If-None-Match` on a valid GET resource returns `304` with no body. Weak tags, comma-separated tags, and `*` are supported. Include a catalog ID query parameter in atlas URLs (for example, `?catalog=<catalogId>`) to avoid reusing a cached atlas after switching snapshots.
-
-All catalog responses allow any origin via `Access-Control-Allow-Origin: *`. `OPTIONS` returns `204`; the CORS methods are `GET, POST, OPTIONS` and the allowed request headers are `Content-Type, If-None-Match`. The plan route accepts `POST` and `OPTIONS`; every other catalog route accepts `GET` and `OPTIONS`.
+All catalog responses allow any origin via `Access-Control-Allow-Origin: *`. `OPTIONS` returns `204`; the CORS methods are `GET, POST, OPTIONS` and the allowed request headers are `Content-Type, If-None-Match`. `/api/v1/flow/expand` and `/api/v1/flow/solve` accept `POST` and `OPTIONS`; every other catalog route accepts `GET` and `OPTIONS`.
 
 Errors use `{"error":{"code":"not_found","message":"Resource not found."}}`. Status codes are `400 invalid_query` (invalid parameters or atlas filename), `404 not_found`, `405 method_not_allowed`, and `500 internal_error`.
 
@@ -113,7 +104,7 @@ Run `neonei-mcp [--api http://127.0.0.1:3002] [--timeout 30s] [--exporter-dir <d
 | `neonei_item` | `id` (required), `lang` |
 | `neonei_recipes` | `id` (required), `direction`, `category`, `adapter`, `voltageTier`, `lang`, `page`, `limit` |
 | `neonei_domain` | Omit `domain` for the inventory. Pass `domain` with optional `q`, `lang`, `page`, `limit` to browse. Pass `domain` and `id`, with optional `lang`, for one record. |
-| `neonei_plan` | Same JSON fields as `POST /api/v1/plan` |
+| `neonei_plan` | NeoFlow expand parameters forwarded to `POST /api/v1/flow/expand` (`target` or `targets`, `amount`, `mode`, `timeUnit`, `objective`, `maxVoltageTier`, `defaultPreset`, `defaultCoil`, `baseBus`, `overrides`, `maxTotalEu`, `maxInputs`, etc.) |
 | `exporter_status` | None; requires `--exporter-dir` |
 | `exporter_export` | `mode` (`data`, `all`, `locale`, or `icons`), optional `handlers`; requires `--exporter-dir` |
 | `exporter_job` | Optional job `id`, otherwise the latest job; requires `--exporter-dir` |

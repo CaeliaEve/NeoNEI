@@ -55,7 +55,7 @@ func resultAs[T any](t *testing.T, response wireResponse) T {
 }
 
 func TestStdioLifecycleAndToolHTTP(t *testing.T) {
-	const planner = `{"amount":2.5,"baseItems":["minecraft:coal@0"],"excludeCategories":["recycling"],"lang":"zh_CN","maxDepth":3,"maxNodes":40,"maxVoltageTier":"LV","overrides":{"i_plate":"r_preferred"},"preferAdapters":["witchery"],"target":"i_plate"}`
+	const planner = `{"amount":2.5,"baseBus":["minecraft:coal@0"],"defaultCoil":"nichrome","defaultPreset":"lcr","excludeCategories":["recycling"],"lang":"zh_CN","maxDepth":3,"maxInputs":{"minecraft:coal@0":10},"maxNodes":40,"maxTotalEu":8192,"maxVoltageTier":"LV","mode":"rate","objective":"min_eu","overrides":{"i_plate":"r_preferred"},"preferAdapters":["witchery"],"target":"i_plate","timeUnit":"s"}`
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		wantQuery := ""
 		switch r.URL.EscapedPath() {
@@ -71,7 +71,7 @@ func TestStdioLifecycleAndToolHTTP(t *testing.T) {
 			wantQuery = "lang=zh_CN&limit=4&page=2&q=oil"
 		case "/api/v1/domains/cropsnh_crops/mod:crop%2Fvariant%23x":
 			wantQuery = "lang=zh_CN"
-		case "/api/v1/plan":
+		case "/api/v1/flow/expand":
 			body, err := io.ReadAll(r.Body)
 			if err != nil || string(body) != planner || r.Method != "POST" || r.Header.Get("Content-Type") != "application/json" {
 				t.Errorf("planner request %s %s (%v)", r.Method, body, err)
@@ -84,7 +84,7 @@ func TestStdioLifecycleAndToolHTTP(t *testing.T) {
 		if r.URL.RawQuery != wantQuery || r.Header.Get("Authorization") != "" {
 			t.Errorf("route %s: expected query %q and no token", r.URL, wantQuery)
 		}
-		if r.URL.Path != "/api/v1/plan" && r.Method != "GET" {
+		if r.URL.Path != "/api/v1/flow/expand" && r.Method != "GET" {
 			t.Errorf("expected GET: %s %s", r.Method, r.URL)
 		}
 		_ = json.NewEncoder(w).Encode(map[string]string{"path": r.URL.EscapedPath()})
@@ -166,7 +166,8 @@ func TestStdioLifecycleAndToolHTTP(t *testing.T) {
 	}
 	list := resultAs[struct{ Tools []tool }](t, responses[2])
 	if len(list.Tools) != 9 || list.Tools[5].Name != "neonei_plan" ||
-		list.Tools[5].Input.Properties["overrides"].Additional.Type != "string" {
+		list.Tools[5].Input.Properties["overrides"].Additional.Type != "string" ||
+		list.Tools[5].Input.Properties["targets"].Items.Properties["entityId"].Type != "string" {
 		t.Fatalf("unexpected tool definitions: %s", responses[2].Result)
 	}
 	for i, response := range responses[3:] {
@@ -201,9 +202,10 @@ func TestStdioErrorsAndDisabledExporter(t *testing.T) {
 {"jsonrpc":"2.0","id":2,"method":"tools/list"}
 {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"exporter_status"}}
 {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"neonei_domain","arguments":{"id":"record-without-domain"}}}
-{"jsonrpc":"2.0","id":5,"method":"not/a/method"}
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"neonei_plan","arguments":{"mode":"rate"}}}
+{"jsonrpc":"2.0","id":6,"method":"not/a/method"}
 {"unclosed"
-{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"neonei_item","arguments":{"id":"missing"}}}`)
+{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"neonei_item","arguments":{"id":"missing"}}}`)
 	init := resultAs[struct{ ProtocolVersion string }](t, responses[0])
 	if init.ProtocolVersion != protocolVersion {
 		t.Fatalf("unsupported version was not negotiated: %s", responses[0].Result)
@@ -212,12 +214,12 @@ func TestStdioErrorsAndDisabledExporter(t *testing.T) {
 	if len(list.Tools) != 6 {
 		t.Fatal("exporter tools should be hidden")
 	}
-	for i, code := range []int{-32602, -32602, -32601, -32700} {
+	for i, code := range []int{-32602, -32602, -32602, -32601, -32700} {
 		if got := responses[i+2].Error; got == nil || got.Code != code {
 			t.Fatalf("response %d: got %+v, expected %d", i+2, got, code)
 		}
 	}
-	failure := resultAs[callResult](t, responses[6])
+	failure := resultAs[callResult](t, responses[7])
 	if !failure.IsError || !strings.Contains(failure.Content[0].Text, "HTTP 404") {
 		t.Fatalf("expected upstream HTTP error as tool result: %+v", failure)
 	}

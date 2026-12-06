@@ -57,7 +57,9 @@ func NewHandler(st *store.Store) http.Handler {
 	get("/api/v1/ores/{ore}", h.ore)
 	get("/api/v1/groups", h.groups)
 	get("/api/v1/groups/{groupKey}", h.group)
-	mux.HandleFunc("/api/v1/plan", h.plan)
+	get("/api/v1/flow/presets", h.flowPresets)
+	mux.HandleFunc("/api/v1/flow/expand", h.flowExpand)
+	mux.HandleFunc("/api/v1/flow/solve", h.flowSolve)
 	get("/assets/atlases/{file}", h.atlas)
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { h.notFound(w) })
 
@@ -67,7 +69,7 @@ func NewHandler(st *store.Store) http.Handler {
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, If-None-Match")
 		if r.Method == http.MethodOptions {
 			allow := "GET, OPTIONS"
-			if r.URL.Path == "/api/v1/plan" {
+			if r.URL.Path == "/api/v1/flow/expand" || r.URL.Path == "/api/v1/flow/solve" {
 				allow = "POST, OPTIONS"
 			}
 			w.Header().Set("Allow", allow)

@@ -460,7 +460,7 @@ func (f fixture) expectError(t *testing.T, method, path string, status int, code
 func (f fixture) checkJSON(t *testing.T, res *http.Response, body []byte, status int) {
 	t.Helper()
 	cache, tag := "public, max-age=60", f.etag
-	if res.Request.URL.Path == "/api/v1/plan" {
+	if res.Request.URL.Path == "/api/v1/flow/expand" || res.Request.URL.Path == "/api/v1/flow/solve" {
 		cache, tag = "no-store", ""
 	}
 	if res.StatusCode != status || res.Header.Get("Content-Type") != "application/json; charset=utf-8" ||
@@ -804,73 +804,117 @@ func TestAdvancedRecipeFilters(t *testing.T) {
 	}
 }
 
-func TestBatch1PlanHTTP(t *testing.T) {
-	const planPath = "/api/v1/plan"
-	const circuit = "gregtech:gt.integrated_circuit@1"
+func TestNeoFlowHTTP(t *testing.T) {
+	const (
+		presetsPath = "/api/v1/flow/presets"
+		expandPath  = "/api/v1/flow/expand"
+		solvePath   = "/api/v1/flow/solve"
+		circuit     = "gregtech:gt.integrated_circuit@1"
+	)
 	f := newFixture(t, func(dir string) {
-		real := dump.Recipe{Category: assembler, Adapter: "gt5u", Order: 1, Inputs: []dump.RecipeInput{
-			{Kind: "item", Choices: []dump.RecipeChoice{{Key: steelKey, Amount: 2, Consume: "consume", Chance: 10000}}},
-			{Kind: "item", Choices: []dump.RecipeChoice{{Key: circuit, Amount: 0, Consume: "keep"}}},
-		}, Outputs: []dump.RecipeOutput{{Key: plateKey, Kind: "item", Amount: 2, Chance: 10000, Role: "result"}}}
+		eu := int64(30)
+		ticks := int64(20)
+		lv := "LV"
+		hv := "HV"
+		real := dump.Recipe{
+			Category: assembler, Adapter: "gt5u", Order: 1, EUPerTick: &eu, DurationTicks: &ticks, VoltageTier: &lv,
+			Inputs: []dump.RecipeInput{
+				{Slot: 0, Kind: "item", Choices: []dump.RecipeChoice{{Key: steelKey, Amount: 2, Consume: "consume", Chance: 10000}}},
+				{Slot: 1, Kind: "item", Choices: []dump.RecipeChoice{{Key: circuit, Amount: 0, Consume: "keep"}}},
+			},
+			Outputs: []dump.RecipeOutput{{Slot: 0, Key: plateKey, Kind: "item", Amount: 2, Chance: 10000, Role: "result"}},
+		}
 		fake := real
 		fake.Order, fake.Inputs, fake.Properties = 0, nil, json.RawMessage(`{"fake":true}`)
-		hv := "HV"
 		overTier := real
 		overTier.VoltageTier = &hv
 		excluded := real
 		excluded.Category = "crafting"
 		excluded.Order = 0
 		recipes := []dump.Recipe{overTier, excluded, fake, real, {
-			Category: "smelting", Adapter: "gt5u", Inputs: []dump.RecipeInput{
-				{Kind: "fluid", Choices: []dump.RecipeChoice{{Key: fluidKey, Amount: 144, Consume: "consume", Chance: 10000}}},
-			}, Outputs: []dump.RecipeOutput{{Key: steelKey, Kind: "item", Amount: 1, Chance: 10000, Role: "result"}},
+			Category: "smelting", Adapter: "gt5u", EUPerTick: &eu, DurationTicks: &ticks, VoltageTier: &lv,
+			Inputs: []dump.RecipeInput{
+				{Slot: 0, Kind: "fluid", Choices: []dump.RecipeChoice{{Key: fluidKey, Amount: 144, Consume: "consume", Chance: 10000}}},
+			},
+			Outputs: []dump.RecipeOutput{{Slot: 0, Key: steelKey, Kind: "item", Amount: 1, Chance: 10000, Role: "result"}},
 		}}
-		for i := 2; i < 42; i++ {
-			tail := real
-			tail.Order = i
-			tail.Outputs = slices.Clone(real.Outputs)
-			tail.Outputs[0].Amount = int64(i + 1)
-			recipes = append(recipes, tail)
-		}
 		writeLines(t, dir, "recipes.jsonl.gz", recipes...)
 	})
-	bodyJSON := fmt.Sprintf(`{"target":%q,"lang":"zh_CN","maxVoltageTier":"MV","excludeCategories":["crafting"]}`, f.plate)
-	res, body := f.requestBody(t, http.MethodPost, planPath, strings.NewReader(bodyJSON), f.etag, "*")
-	f.checkJSON(t, res, body, http.StatusOK)
-	var got plan.Result
-	check(t, json.Unmarshal(body, &got))
-	if got.Amount != 1 || got.Root.Status != "crafted" || got.Root.Runs != 0.5 ||
-		got.Root.AlternativeCount != 42 || got.Root.CategoryID != assembler || got.Root.VoltageTier != nil ||
-		len(got.Root.Children) != 1 || got.Root.Children[0].RecipeID == "" ||
-		!slices.Equal(got.RawInputs, []plan.Material{{EntityID: f.fluid, Kind: "fluid", Amount: 144}}) ||
-		!slices.Equal(got.Catalysts, []plan.Material{{EntityID: circuit, Kind: "item", Amount: 1}}) ||
-		got.Entities[f.steel].PlainName != "钢锭" || len(got.Entities) != 4 {
-		t.Fatalf("plan: %s", body)
+
+	// 1. GET /api/v1/flow/presets + ETag 304 caching
+	presets := getJSON[plan.PresetsResponse](t, f, presetsPath+"?lang=zh_CN")
+	if len(presets.VoltageTiers) != len(plan.VoltageTiers) || len(presets.Coils) != len(plan.HeatingCoils) ||
+		len(presets.Machines) != len(plan.BuiltinPresets) || len(presets.BaseBuses) == 0 {
+		t.Fatalf("unexpected presets: %+v", presets)
 	}
-	res, body = f.requestBody(t, http.MethodPost, planPath, strings.NewReader(fmt.Sprintf(`{"target":%q}`, f.fluid)))
-	f.checkJSON(t, res, body, http.StatusOK)
-	check(t, json.Unmarshal(body, &got))
-	if got.Root.Status != "raw" || got.Root.EntityID != f.fluid || got.RawInputs[0].Kind != "fluid" {
-		t.Fatalf("fluid target: %s", body)
+	notMod, _ := f.request(t, http.MethodGet, presetsPath, f.etag)
+	if notMod.StatusCode != http.StatusNotModified {
+		t.Fatalf("presets ETag: got %d, want 304", notMod.StatusCode)
 	}
+
+	// 2. POST /api/v1/flow/expand (rate mode with MV overclocking)
+	expandBody := fmt.Sprintf(`{"target":%q,"amount":2,"mode":"rate","timeUnit":"s","lang":"zh_CN","maxVoltageTier":"MV","excludeCategories":["crafting"]}`, f.plate)
+	res, body := f.requestBody(t, http.MethodPost, expandPath, strings.NewReader(expandBody), f.etag, "*")
+	f.checkJSON(t, res, body, http.StatusOK)
+	if res.Header.Get("Cache-Control") != "no-store" || res.Header.Get("ETag") != "" {
+		t.Fatalf("expand cache headers: %v", res.Header)
+	}
+	var expanded plan.ExpandResult
+	check(t, json.Unmarshal(body, &expanded))
+	if expanded.Solution == nil || expanded.Solution.Status != "optimal" || len(expanded.Graph.Nodes) != 2 ||
+		len(expanded.Solution.RawInputs) != 1 || expanded.Solution.RawInputs[0].EntityID != f.fluid ||
+		expanded.Solution.RawInputs[0].Amount != 288 ||
+		len(expanded.Solution.Catalysts) != 1 || expanded.Solution.Catalysts[0].EntityID != circuit ||
+		expanded.Solution.Entities[f.steel].PlainName != "钢锭" || expanded.Solution.Nodes[0].Overclock.VoltageTier != "MV" {
+		t.Fatalf("expand rate result: %s", body)
+	}
+
+	// 3. POST /api/v1/flow/expand candidatesOnly preview
+	candBody := fmt.Sprintf(`{"expandEntityId":%q,"candidatesOnly":true,"maxVoltageTier":"MV","excludeCategories":["crafting"],"lang":"zh_CN"}`, f.plate)
+	res, body = f.requestBody(t, http.MethodPost, expandPath, strings.NewReader(candBody))
+	f.checkJSON(t, res, body, http.StatusOK)
+	var preview plan.ExpandResult
+	check(t, json.Unmarshal(body, &preview))
+	if preview.Solution != nil || len(preview.Candidates) < 1 || preview.Candidates[0].Fake ||
+		preview.Candidates[0].Overclock.VoltageTier != "MV" || preview.Entities[f.steel].PlainName != "钢锭" {
+		t.Fatalf("candidatesOnly preview: %s", body)
+	}
+
+	// 4. POST /api/v1/flow/solve on the returned graph in batch mode
+	graph := expanded.Graph
+	graph.Mode = "batch"
+	solveBytes, err := json.Marshal(graph)
+	check(t, err)
+	res, body = f.requestBody(t, http.MethodPost, solvePath, strings.NewReader(string(solveBytes)))
+	f.checkJSON(t, res, body, http.StatusOK)
+	var solved plan.FlowResult
+	check(t, json.Unmarshal(body, &solved))
+	if solved.Status != "optimal" || solved.Mode != "batch" || solved.Energy.TotalEU <= 0 || len(solved.Edges) != 1 {
+		t.Fatalf("batch solve result: %s", body)
+	}
+
+	// 5. Validation, 404, 405, CORS OPTIONS, and removed legacy /api/v1/plan
 	for _, tc := range []struct {
-		label, input, code string
-		status             int
+		label, path, input, code string
+		status                   int
 	}{
-		{"missing body", "", "invalid_query", 400}, {"null", "null", "invalid_query", 400},
-		{"malformed", `{"target":`, "invalid_query", 400}, {"blank target", `{"target":" "}`, "invalid_query", 400},
-		{"unknown field", fmt.Sprintf(`{"target":%q,"extra":true}`, f.plate), "invalid_query", 400},
-		{"trailing value", fmt.Sprintf(`{"target":%q} {}`, f.plate), "invalid_query", 400},
-		{"type mismatch", fmt.Sprintf(`{"target":%q,"amount":"1"}`, f.plate), "invalid_query", 400},
-		{"bad tier", fmt.Sprintf(`{"target":%q,"maxVoltageTier":"lv"}`, f.plate), "invalid_query", 400},
-		{"bad depth", fmt.Sprintf(`{"target":%q,"maxDepth":0}`, f.plate), "invalid_query", 400},
-		{"bad nodes", fmt.Sprintf(`{"target":%q,"maxNodes":2001}`, f.plate), "invalid_query", 400},
-		{"invalid override", fmt.Sprintf(`{"target":%q,"overrides":{%q:"missing"}}`, f.plate, f.plate), "invalid_query", 400},
-		{"unknown entity", `{"target":"missing"}`, "not_found", 404},
-		{"oversized", fmt.Sprintf(`{"target":%q}`, f.plate) + strings.Repeat(" ", 64<<10), "invalid_query", 400},
+		{"expand empty", expandPath, "", "invalid_query", 400},
+		{"expand null", expandPath, "null", "invalid_query", 400},
+		{"expand malformed", expandPath, `{"target":`, "invalid_query", 400},
+		{"expand unknown field", expandPath, fmt.Sprintf(`{"target":%q,"extra":true}`, f.plate), "invalid_query", 400},
+		{"expand trailing", expandPath, fmt.Sprintf(`{"target":%q} {}`, f.plate), "invalid_query", 400},
+		{"expand bad tier", expandPath, fmt.Sprintf(`{"target":%q,"maxVoltageTier":"lv"}`, f.plate), "invalid_query", 400},
+		{"expand bad mode", expandPath, fmt.Sprintf(`{"target":%q,"mode":"turbo"}`, f.plate), "invalid_query", 400},
+		{"expand bad override", expandPath, fmt.Sprintf(`{"target":%q,"overrides":{%q:"missing"}}`, f.plate, f.plate), "invalid_query", 400},
+		{"expand unknown target", expandPath, `{"target":"missing"}`, "not_found", 404},
+		{"expand oversized", expandPath, fmt.Sprintf(`{"target":%q}`, f.plate) + strings.Repeat(" ", 256<<10), "invalid_query", 400},
+		{"solve missing targets", solvePath, `{"nodes":[]}`, "invalid_query", 400},
+		{"solve unknown target", solvePath, `{"targets":[{"entityId":"missing","amount":1}]}`, "not_found", 404},
+		{"solve bad coil", solvePath, fmt.Sprintf(`{"targets":[{"entityId":%q,"amount":1}],"nodes":[{"id":"n1","recipeId":"r1","machine":{"coilTier":"lava"}}]}`, f.plate), "invalid_query", 400},
+		{"solve oversized", solvePath, fmt.Sprintf(`{"targets":[{"entityId":%q,"amount":1}]}`, f.plate) + strings.Repeat(" ", 256<<10), "invalid_query", 400},
 	} {
 		t.Run(tc.label, func(t *testing.T) {
-			res, body := f.requestBody(t, http.MethodPost, planPath, strings.NewReader(tc.input), f.etag)
+			res, body := f.requestBody(t, http.MethodPost, tc.path, strings.NewReader(tc.input), f.etag)
 			f.checkJSON(t, res, body, tc.status)
 			var got struct{ Error struct{ Code string } }
 			check(t, json.Unmarshal(body, &got))
@@ -879,12 +923,15 @@ func TestBatch1PlanHTTP(t *testing.T) {
 			}
 		})
 	}
-	method := f.expectError(t, http.MethodGet, planPath, http.StatusMethodNotAllowed, "method_not_allowed")
-	preflight, _ := f.request(t, http.MethodOptions, planPath)
-	if preflight.StatusCode != http.StatusNoContent || preflight.Header.Get("Allow") != "POST, OPTIONS" ||
-		method.Header.Get("Allow") != "POST, OPTIONS" {
-		t.Fatalf("plan methods: %v %v", method.Header, preflight.Header)
+	for _, postPath := range []string{expandPath, solvePath} {
+		method := f.expectError(t, http.MethodGet, postPath, http.StatusMethodNotAllowed, "method_not_allowed")
+		preflight, _ := f.request(t, http.MethodOptions, postPath)
+		if preflight.StatusCode != http.StatusNoContent || preflight.Header.Get("Allow") != "POST, OPTIONS" ||
+			method.Header.Get("Allow") != "POST, OPTIONS" {
+			t.Fatalf("%s methods: %v %v", postPath, method.Header, preflight.Header)
+		}
 	}
+	f.expectError(t, http.MethodPost, "/api/v1/plan", http.StatusNotFound, "not_found")
 }
 
 func newFixture(t *testing.T, customize ...func(string)) fixture {
