@@ -26,6 +26,7 @@ type Store struct {
 	db                          *sql.DB
 	id, atlasDir, defaultLocale string
 	producers                   recipeMetadataCache
+	domains                     domainIconCache
 }
 
 func openDB(path, params string) (*sql.DB, error) {

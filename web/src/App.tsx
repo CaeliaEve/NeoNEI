@@ -12,7 +12,7 @@ import { CatalogProvider, readStorage, toItemSummary, useCatalog, useResource, u
 import { CategoryIndex, CategoryView } from './views/CategoryView'
 import { ItemDetail } from './views/ItemDetail'
 import { OreGroupIndex, OreGroupView } from './views/OreGroupView'
-import { DomainIndex, DomainList, DomainRecord } from './views/DomainsView'
+import { DomainList, DomainRecord } from './views/DomainsView'
 import { PlannerView } from './views/PlannerView'
 
 type DrawerId = 'navigation-drawer' | 'items-drawer'
@@ -88,8 +88,7 @@ function CenterView() {
     case 'ores': case 'groups': return <OreGroupIndex mode={route.name} />
     case 'ore': return <OreGroupView mode="ores" id={route.ore} />
     case 'group': return <OreGroupView mode="groups" id={route.groupKey} />
-    case 'domains': return <DomainIndex />
-    case 'domain': return <DomainList domain={route.domain} />
+    case 'domains': case 'domain': return <DomainList domain={route.name === 'domain' ? route.domain : undefined} />
     case 'domainRecord': return <DomainRecord domain={route.domain} id={route.id} />
   }
 }

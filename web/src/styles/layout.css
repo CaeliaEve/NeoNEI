@@ -193,6 +193,7 @@
 .sec-head:hover { background: var(--button-hover); }
 .sec-meta { margin-inline-start: auto; font-weight: normal; color: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; }
 .tile-wall { display: grid; grid-template-columns: repeat(auto-fill, minmax(100px, 1fr)); gap: 6px; }
+.tile-wall.is-loading { opacity: .68; }
 .block-tile {
   position: relative; display: flex; flex-direction: column; align-items: center; justify-content: flex-start;
   gap: 6px; padding: 11px 6px 7px; min-height: 98px; min-width: 0;

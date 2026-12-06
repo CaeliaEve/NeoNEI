@@ -106,32 +106,45 @@ func TestDomainRecordIcons(t *testing.T) {
 	}
 	exec(`INSERT INTO items (id, item_key, registry, meta, mod_id, nei_order, stack_limit, durability, hidden, icon_atlas, icon_x, icon_y)
  VALUES ('i_ctrl','gregtech:gt.blockmachines@1000','gregtech:gt.blockmachines',1000,'gregtech',1,64,0,0,2,64,128),
-        ('i_ingot','gregtech:gt.metaitem.01@11305','gregtech:gt.metaitem.01',11305,'gregtech',2,64,0,0,1,0,64),
-        ('i_link','minecraft:diamond@0','minecraft:diamond',0,'minecraft',3,64,0,0,0,128,0)`)
+        ('i_ctrl2','gregtech:gt.blockmachines@1001','gregtech:gt.blockmachines',1001,'gregtech',2,64,0,0,2,0,0),
+        ('i_ingot','gregtech:gt.metaitem.01@11305','gregtech:gt.metaitem.01',11305,'gregtech',3,64,0,0,1,0,64),
+        ('i_dust','gregtech:gt.metaitem.01@2305','gregtech:gt.metaitem.01',2305,'gregtech',4,64,0,0,1,192,64),
+        ('i_link','minecraft:diamond@0','minecraft:diamond',0,'minecraft',5,64,0,0,0,128,0)`)
+	exec(`INSERT INTO fluids (id, fluid_key, registry, mod_id, temperature, is_gas, viscosity, luminosity, density, icon_atlas, icon_x, icon_y)
+ VALUES ('f_water','fluid:ic2distilledwater','ic2distilledwater','IC2',300,0,1000,0,1000,5,64,0)`)
 	exec(`INSERT INTO domain_records (domain, id, name, search_text, payload_json) VALUES
- ('structures','1000','EBF','ebf','{"controller":"gregtech:gt.blockmachines@1000"}'),
+ ('structures','1000','EBF','ebf','{"controller":"gregtech:gt.blockmachines@1000","layout":[[[0]]]}'),
  ('gt_materials','Steel','Steel','steel','{"color":"#808080","forms":{"ingot":"gregtech:gt.metaitem.01@11305"}}'),
+ ('gt_underground_fluids','Europa','Europa','europa','{"fluids":[{"fluid":"fluid:ic2distilledwater"}]}'),
+ ('tc4_aspects','aqua','Aqua','aqua','{"color":"#3CD4FC"}'),
  ('tc4_research','FALLBACK','Fallback','fallback','{}')`)
 	exec(`INSERT INTO domain_item_links (domain, record_id, item_id) VALUES
  ('structures','1000','i_link'),
+ ('tc4_aspects','aqua','i_link'),
  ('tc4_research','FALLBACK','i_link')`)
 
 	domains, err := s.ListDomains()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(domains) != 3 {
-		t.Fatalf("got %d domains, want 3", len(domains))
+	if len(domains) != 5 {
+		t.Fatalf("got %d domains, want 5", len(domains))
 	}
 	byDomain := make(map[string]DomainCount, len(domains))
 	for _, d := range domains {
 		byDomain[d.Domain] = d
 	}
 	if got := byDomain["structures"]; got.IconAtlas == nil || *got.IconAtlas != 2 || *got.IconX != 64 {
-		t.Errorf("structures should prefer controller icon: %+v", got)
+		t.Errorf("structures should resolve exact multi-meta controller item_key: %+v", got)
 	}
-	if got := byDomain["gt_materials"]; got.IconAtlas == nil || *got.IconAtlas != 1 || got.Color != "#808080" {
-		t.Errorf("gt_materials should resolve ingot icon and color: %+v", got)
+	if got := byDomain["gt_materials"]; got.IconAtlas == nil || *got.IconAtlas != 1 || *got.IconX != 0 || got.Color != "#808080" {
+		t.Errorf("gt_materials should resolve exact multi-meta ingot item_key and color: %+v", got)
+	}
+	if got := byDomain["gt_underground_fluids"]; got.IconAtlas == nil || *got.IconAtlas != 5 || *got.IconX != 64 {
+		t.Errorf("gt_underground_fluids should resolve fluid_key directly: %+v", got)
+	}
+	if got := byDomain["tc4_aspects"]; got.IconAtlas != nil || got.Color != "#3CD4FC" {
+		t.Errorf("tc4_aspects should keep aspect color swatch without random linked item: %+v", got)
 	}
 	if got := byDomain["tc4_research"]; got.IconAtlas == nil || *got.IconAtlas != 0 || *got.IconX != 128 {
 		t.Errorf("tc4_research should fall back to linked item icon: %+v", got)
@@ -141,7 +154,7 @@ func TestDomainRecordIcons(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(page.Records) != 1 || page.Records[0].IconAtlas == nil || *page.Records[0].IconAtlas != 2 {
-		t.Errorf("ListDomain structures missing controller icon: %+v", page.Records)
+	if len(page.Records) != 1 || page.Records[0].IconAtlas == nil || *page.Records[0].IconAtlas != 2 || *page.Records[0].IconX != 64 {
+		t.Errorf("ListDomain structures missing exact controller icon: %+v", page.Records)
 	}
 }

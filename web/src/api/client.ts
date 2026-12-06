@@ -69,9 +69,9 @@ export const api = {
   ore: (ore: string, query: LocalizedPage, signal?: AbortSignal) => request<ItemPage & { ore: string }>(`/ores/${segment(ore)}`, query, signal),
   groups: (query: LocalizedPage & { q?: string }, signal?: AbortSignal) => request<GroupPage>('/groups', query, signal),
   group: (key: string, query: LocalizedPage, signal?: AbortSignal) => request<ItemPage & { group: GroupSummary }>(`/groups/${segment(key)}`, query, signal),
-  domains: (signal?: AbortSignal) => request<{ domains: DomainCount[] }>('/domains', undefined, signal),
+  domains: (signal?: AbortSignal) => request<{ domains: DomainCount[] }>('/domains', { icons: 1 }, signal),
   domain: (domain: string, query: LocalizedPage & { q?: string; item?: string }, signal?: AbortSignal) =>
-    request<DomainPage>(`/domains/${segment(domain)}`, query, signal),
+    request<DomainPage>(`/domains/${segment(domain)}`, { ...query, icons: 1 }, signal),
   domainRecord: (domain: string, id: string, lang: string, signal?: AbortSignal) =>
     request<DomainDetail>(`/domains/${segment(domain)}/${segment(id)}`, { lang }, signal),
   plan: (body: PlanRequest, signal?: AbortSignal) => request<PlanResult>('/plan', undefined, signal, body, 'no-store'),

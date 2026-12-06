@@ -48,16 +48,30 @@ function DomainVisual({ icon, color, fallbackIcon, catalogId, size }: {
   return <span className="tile-fallback-glyph" aria-hidden="true">◈</span>
 }
 
+const domainListCache = new Map<string, DomainCount[]>()
+
 function DomainBrowser({ requestedDomain }: { requestedDomain?: string }) {
   const { catalogId, lang, query, updateQuery } = useCatalog()
   const t = useText()
-  const domainsResult = useResource(['domains'], api.domains, catalogId)
-  const domains = sortDomainCounts(domainsResult.data?.domains ?? [])
+  const cachedDomains = domainListCache.get(catalogId)
+  const domainsResult = useResource(
+    cachedDomains ? null : ['domains'],
+    async signal => {
+      const data = await api.domains(signal)
+      if (catalogId && data.domains.length) domainListCache.set(catalogId, data.domains)
+      return data
+    },
+    catalogId,
+  )
+  const rawDomains = cachedDomains ?? domainsResult.data?.domains ?? []
+  const domains = sortDomainCounts(rawDomains)
 
-  const storedDomain = readStorage<string>('lastDomain', 'structures')
+  const storedDomain = readStorage<string>('lastDomain', 'structures') || 'structures'
   const activeDomain = requestedDomain
-    || (domains.some(d => d.domain === storedDomain) ? storedDomain
-      : domains.some(d => d.domain === 'structures') ? 'structures' : domains[0]?.domain ?? '')
+    || (domains.length
+      ? (domains.some(d => d.domain === storedDomain) ? storedDomain
+        : domains.some(d => d.domain === 'structures') ? 'structures' : domains[0].domain)
+      : storedDomain)
   const activeDomainInfo = domains.find(d => d.domain === activeDomain)
 
   useEffect(() => {
@@ -73,13 +87,15 @@ function DomainBrowser({ requestedDomain }: { requestedDomain?: string }) {
     activeDomain && !waiting ? ['domain', activeDomain, q, item, page, lang] : null,
     signal => api.domain(activeDomain, { page, limit: 60, lang, item, q }, signal),
     catalogId,
+    ['domain-browser'],
   )
   const linkedFilter = useResource(item ? ['item', item, lang] : null, signal => api.item(item, lang, signal), catalogId)
-  const recordData = recordsResult.data
+  const recordData = recordsResult.data ?? recordsResult.previousData
   const changePage = (next: number) => updateQuery({ page: next === 1 ? null : next })
 
   return <>
-    <QueryState result={domainsResult} empty={domainsResult.data?.domains.length === 0 ? t('noDomains') : undefined}>
+    <QueryState result={cachedDomains ? { loading: false, retry: domainsResult.retry } : domainsResult}
+      empty={!cachedDomains && domainsResult.data?.domains.length === 0 ? t('noDomains') : undefined}>
       {domains.length > 0 && <nav className="mini-dom-bar" aria-label={t('domains')}>
         {domains.map(entry => {
           const active = entry.domain === activeDomain
@@ -114,9 +130,10 @@ function DomainBrowser({ requestedDomain }: { requestedDomain?: string }) {
         {recordData && lastPage(recordData) > 1 && <Pager data={recordData} compact onPage={changePage} />}
       </div>
 
-      <QueryState result={recordsResult} empty={waiting ? t('searching') : undefined}>
+      <QueryState result={{ ...recordsResult, loading: recordsResult.loading && !recordData }}
+        empty={waiting && !recordData ? t('searching') : undefined}>
         {recordData && <>
-          {recordData.records.length > 0 ? <div className="tile-wall">
+          {recordData.records.length > 0 ? <div className={`tile-wall${recordsResult.loading ? ' is-loading' : ''}`}>
             {recordData.records.map(record => (
               <Link to={domainPath(activeDomain, record.id)} key={record.id} className="block-tile" title={record.plainName}>
                 <span className="tile-pedestal">
@@ -137,7 +154,7 @@ export function DomainIndex() {
   return <DomainBrowser />
 }
 
-export function DomainList({ domain }: { domain: string }) {
+export function DomainList({ domain }: { domain?: string }) {
   return <DomainBrowser requestedDomain={domain} />
 }
 

@@ -381,6 +381,13 @@ func (s *Store) CategoryRecipes(id, lang string, filters RecipeFilters, page, li
 	return p, err
 }
 
+type domainIconCache struct {
+	mu      sync.Mutex
+	list    []DomainCount
+	loaded  bool
+	byLinks map[string]map[string]string
+}
+
 type DomainCount struct {
 	Domain string `json:"domain"`
 	Count  int    `json:"count"`
@@ -397,7 +404,17 @@ var domainIconHints = map[string][]string{
 	"tc4_aspects":           {"aqua", "ignis", "praecantatio", "aer"},
 }
 
+const domainVisualExpr = `CASE WHEN domain='structures' THEN json_object('controller', json_extract(payload_json, '$.controller')) ELSE payload_json END`
+
 func (s *Store) ListDomains() ([]DomainCount, error) {
+	s.domains.mu.Lock()
+	if s.domains.loaded {
+		cached := slices.Clone(s.domains.list)
+		s.domains.mu.Unlock()
+		return cached, nil
+	}
+	s.domains.mu.Unlock()
+
 	domains, err := collect(s.db, `SELECT domain,count(*) FROM domain_records GROUP BY domain ORDER BY domain`,
 		func(row scanner) (v DomainCount, err error) {
 			err = row.Scan(&v.Domain, &v.Count)
@@ -414,20 +431,13 @@ func (s *Store) ListDomains() ([]DomainCount, error) {
 		var payload []byte
 		var found bool
 		for _, hint := range domainIconHints[dc.Domain] {
-			if err := s.db.QueryRow(`SELECT id, payload_json FROM domain_records WHERE domain=? AND id=?`, dc.Domain, hint).Scan(&recID, &payload); err == nil {
+			if err := s.db.QueryRow(`SELECT id, `+domainVisualExpr+` FROM domain_records WHERE domain=? AND id=?`, dc.Domain, hint).Scan(&recID, &payload); err == nil {
 				found = true
 				break
 			}
 		}
 		if !found {
-			if err := s.db.QueryRow(`SELECT d.id, d.payload_json FROM domain_records d
- WHERE d.domain=? AND EXISTS (SELECT 1 FROM domain_item_links dl WHERE dl.domain=d.domain AND dl.record_id=d.id)
- ORDER BY d.name, d.id LIMIT 1`, dc.Domain).Scan(&recID, &payload); err == nil {
-				found = true
-			}
-		}
-		if !found {
-			if err := s.db.QueryRow(`SELECT id, payload_json FROM domain_records WHERE domain=? ORDER BY name, id LIMIT 1`, dc.Domain).Scan(&recID, &payload); err == nil {
+			if err := s.db.QueryRow(`SELECT id, `+domainVisualExpr+` FROM domain_records WHERE domain=? ORDER BY name, id LIMIT 1`, dc.Domain).Scan(&recID, &payload); err == nil {
 				found = true
 			}
 		}
@@ -437,15 +447,53 @@ func (s *Store) ListDomains() ([]DomainCount, error) {
 			payloads = append(payloads, payload)
 		}
 	}
-	if err := s.hydrateDomainIcons(reps, payloads, ""); err != nil {
+	if err := s.hydrateDomainIcons(reps, payloads); err != nil {
 		return nil, err
 	}
+	// If the alphabetically first record had neither icon nor color, pick the first linked icon for that domain.
+	fallbackRefs := make(map[string]string)
+	fallbackDom := make(map[int]string)
 	for i := range domains {
-		if idx, ok := idxByDomain[domains[i].Domain]; ok {
+		idx, ok := idxByDomain[domains[i].Domain]
+		if !ok {
+			continue
+		}
+		if reps[idx].IconAtlas != nil || reps[idx].Color != "" {
 			domains[i].Icon = reps[idx].Icon
 			domains[i].Color = reps[idx].Color
+			continue
+		}
+		links, err := s.domainFirstLinks(domains[i].Domain)
+		if err != nil {
+			return nil, err
+		}
+		bestRec, bestItem := "", ""
+		for recID, itemID := range links {
+			if bestRec == "" || recID < bestRec {
+				bestRec, bestItem = recID, itemID
+			}
+		}
+		if bestItem != "" {
+			fallbackDom[i] = bestItem
+			fallbackRefs[bestItem] = refKind(bestItem)
 		}
 	}
+	if len(fallbackRefs) > 0 {
+		icons, err := s.lookupRefIcons(fallbackRefs)
+		if err != nil {
+			return nil, err
+		}
+		for i, itemID := range fallbackDom {
+			if ic, ok := icons[itemID]; ok {
+				domains[i].Icon = ic
+			}
+		}
+	}
+
+	s.domains.mu.Lock()
+	s.domains.list = slices.Clone(domains)
+	s.domains.loaded = true
+	s.domains.mu.Unlock()
 	return domains, nil
 }
 
@@ -621,7 +669,177 @@ func extractDomainVisual(domain string, payload []byte) (ref, kind, color string
 	return ref, kind, color
 }
 
-func (s *Store) hydrateDomainIcons(records []DomainSummary, payloads [][]byte, lang string) error {
+func refKind(ref string) string {
+	if strings.HasPrefix(ref, "f_") || strings.HasPrefix(ref, "fluid:") {
+		return "fluid"
+	}
+	return "item"
+}
+
+func (s *Store) lookupRefIcons(refs map[string]string) (map[string]Icon, error) {
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	itemKeys := make([]string, 0, len(refs))
+	fluidKeys := make([]string, 0, len(refs))
+	for ref, kind := range refs {
+		if kind == "fluid" || refKind(ref) == "fluid" {
+			fluidKeys = append(fluidKeys, ref)
+		} else {
+			itemKeys = append(itemKeys, ref)
+		}
+	}
+	result := make(map[string]Icon, len(refs))
+
+	queryItems := func(keys []string) (map[string]Icon, error) {
+		raw, err := json.Marshal(keys)
+		if err != nil {
+			return nil, err
+		}
+		rows, err := s.db.Query(`WITH want AS (SELECT value AS k FROM json_each(?))
+ SELECT w.k, i.icon_atlas, i.icon_x, i.icon_y, i.icon_anim_json, i.has_effect
+ FROM want w JOIN items i ON i.id = w.k WHERE i.icon_atlas IS NOT NULL
+ UNION ALL
+ SELECT w.k, i.icon_atlas, i.icon_x, i.icon_y, i.icon_anim_json, i.has_effect
+ FROM want w JOIN items i ON i.item_key = w.k WHERE i.icon_atlas IS NOT NULL`, string(raw))
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		found := make(map[string]Icon, len(keys))
+		for rows.Next() {
+			var k string
+			var ic Icon
+			var anim []byte
+			if err := rows.Scan(&k, &ic.IconAtlas, &ic.IconX, &ic.IconY, &anim, &ic.HasEffect); err != nil {
+				return nil, err
+			}
+			if _, exists := found[k]; exists {
+				continue
+			}
+			if err := ic.decodeAnim(anim); err != nil {
+				return nil, err
+			}
+			found[k] = ic
+		}
+		return found, rows.Err()
+	}
+
+	if len(itemKeys) > 0 {
+		found, err := queryItems(itemKeys)
+		if err != nil {
+			return nil, err
+		}
+		for k, ic := range found {
+			result[k] = ic
+		}
+		// Strip NBT suffix (#...) for raw item keys that did not match verbatim.
+		bases := make(map[string][]string)
+		for _, k := range itemKeys {
+			if _, ok := result[k]; !ok {
+				if base, _, hasNBT := strings.Cut(k, "#"); hasNBT && base != "" {
+					bases[base] = append(bases[base], k)
+				}
+			}
+		}
+		if len(bases) > 0 {
+			baseKeys := make([]string, 0, len(bases))
+			for base := range bases {
+				baseKeys = append(baseKeys, base)
+			}
+			baseFound, err := queryItems(baseKeys)
+			if err != nil {
+				return nil, err
+			}
+			for base, ic := range baseFound {
+				for _, orig := range bases[base] {
+					result[orig] = ic
+				}
+			}
+		}
+	}
+
+	if len(fluidKeys) > 0 {
+		raw, err := json.Marshal(fluidKeys)
+		if err != nil {
+			return nil, err
+		}
+		rows, err := s.db.Query(`WITH want AS (SELECT value AS k FROM json_each(?))
+ SELECT w.k, f.icon_atlas, f.icon_x, f.icon_y, f.icon_anim_json
+ FROM want w JOIN fluids f ON f.id = w.k WHERE f.icon_atlas IS NOT NULL
+ UNION ALL
+ SELECT w.k, f.icon_atlas, f.icon_x, f.icon_y, f.icon_anim_json
+ FROM want w JOIN fluids f ON f.fluid_key = w.k WHERE f.icon_atlas IS NOT NULL`, string(raw))
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var k string
+			var ic Icon
+			var anim []byte
+			if err := rows.Scan(&k, &ic.IconAtlas, &ic.IconX, &ic.IconY, &anim); err != nil {
+				return nil, err
+			}
+			if _, exists := result[k]; exists {
+				continue
+			}
+			if err := ic.decodeAnim(anim); err != nil {
+				return nil, err
+			}
+			result[k] = ic
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return result, nil
+}
+
+func (s *Store) domainFirstLinks(domain string) (map[string]string, error) {
+	s.domains.mu.Lock()
+	if s.domains.byLinks != nil {
+		if cached, ok := s.domains.byLinks[domain]; ok {
+			s.domains.mu.Unlock()
+			return cached, nil
+		}
+	}
+	s.domains.mu.Unlock()
+
+	rows, err := s.db.Query(`SELECT dl.record_id, dl.item_id
+ FROM domain_item_links dl
+ LEFT JOIN items i ON i.id = dl.item_id
+ LEFT JOIN fluids f ON f.id = dl.item_id
+ WHERE dl.domain = ?
+   AND (i.icon_atlas IS NOT NULL OR f.icon_atlas IS NOT NULL)`, domain)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	links := make(map[string]string)
+	for rows.Next() {
+		var recID, itemID string
+		if err := rows.Scan(&recID, &itemID); err != nil {
+			return nil, err
+		}
+		if _, exists := links[recID]; !exists {
+			links[recID] = itemID
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	s.domains.mu.Lock()
+	if s.domains.byLinks == nil {
+		s.domains.byLinks = make(map[string]map[string]string)
+	}
+	s.domains.byLinks[domain] = links
+	s.domains.mu.Unlock()
+	return links, nil
+}
+
+func (s *Store) hydrateDomainIcons(records []DomainSummary, payloads [][]byte) error {
 	if len(records) == 0 {
 		return nil
 	}
@@ -638,7 +856,7 @@ func (s *Store) hydrateDomainIcons(records []DomainSummary, payloads [][]byte, l
 		}
 	}
 	if len(refs) > 0 {
-		entities, err := s.Hydrate(refs, lang)
+		icons, err := s.lookupRefIcons(refs)
 		if err != nil {
 			return err
 		}
@@ -646,69 +864,43 @@ func (s *Store) hydrateDomainIcons(records []DomainSummary, payloads [][]byte, l
 			if ref == "" {
 				continue
 			}
-			if ent, ok := entities[ref]; ok && ent.IconAtlas != nil {
-				records[i].Icon = ent.Icon
+			if ic, ok := icons[ref]; ok {
+				records[i].Icon = ic
 			}
 		}
 	}
-	missing := make([]int, 0)
+	byDom := make(map[string][]int)
 	for i := range records {
 		if records[i].IconAtlas == nil && !(records[i].Domain == "tc4_aspects" && records[i].Color != "") {
-			missing = append(missing, i)
+			byDom[records[i].Domain] = append(byDom[records[i].Domain], i)
 		}
 	}
-	if len(missing) == 0 {
+	if len(byDom) == 0 {
 		return nil
 	}
-	type pair struct {
-		Domain string `json:"domain"`
-		ID     string `json:"id"`
+	fallbackRefs := make(map[string]string)
+	fallbackIdx := make(map[int]string)
+	for dom, indices := range byDom {
+		links, err := s.domainFirstLinks(dom)
+		if err != nil {
+			return err
+		}
+		for _, idx := range indices {
+			if itemID := links[records[idx].ID]; itemID != "" {
+				fallbackIdx[idx] = itemID
+				fallbackRefs[itemID] = refKind(itemID)
+			}
+		}
 	}
-	pairs := make([]pair, len(missing))
-	for j, idx := range missing {
-		pairs[j] = pair{Domain: records[idx].Domain, ID: records[idx].ID}
+	if len(fallbackRefs) == 0 {
+		return nil
 	}
-	rawPairs, err := json.Marshal(pairs)
+	icons, err := s.lookupRefIcons(fallbackRefs)
 	if err != nil {
 		return err
 	}
-	rows, err := s.db.Query(`WITH want AS (
-  SELECT json_extract(value, '$.domain') AS domain, json_extract(value, '$.id') AS id FROM json_each(?)
- )
- SELECT dl.domain, dl.record_id, e.icon_atlas, e.icon_x, e.icon_y, e.icon_anim_json, e.has_effect
- FROM want w
- JOIN domain_item_links dl ON dl.domain=w.domain AND dl.record_id=w.id
- JOIN (
-  SELECT id, icon_atlas, icon_x, icon_y, icon_anim_json, has_effect FROM items WHERE icon_atlas IS NOT NULL
-  UNION ALL
-  SELECT id, icon_atlas, icon_x, icon_y, icon_anim_json, 0 FROM fluids WHERE icon_atlas IS NOT NULL
- ) e ON e.id=dl.item_id
- ORDER BY dl.domain, dl.record_id, dl.item_id`, string(rawPairs))
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	byKey := make(map[pair]Icon, len(missing))
-	for rows.Next() {
-		var p pair
-		var ic Icon
-		var anim []byte
-		if err := rows.Scan(&p.Domain, &p.ID, &ic.IconAtlas, &ic.IconX, &ic.IconY, &anim, &ic.HasEffect); err != nil {
-			return err
-		}
-		if _, exists := byKey[p]; exists {
-			continue
-		}
-		if err := ic.decodeAnim(anim); err != nil {
-			return err
-		}
-		byKey[p] = ic
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	for _, idx := range missing {
-		if ic, ok := byKey[pair{Domain: records[idx].Domain, ID: records[idx].ID}]; ok {
+	for idx, itemID := range fallbackIdx {
+		if ic, ok := icons[itemID]; ok {
 			records[idx].Icon = ic
 		}
 	}
@@ -741,7 +933,7 @@ func (s *Store) ListDomain(domain, q, itemID, lang string, page, limit int) (*Do
 		rec     DomainSummary
 		payload []byte
 	}
-	rows, err := collect(s.db, `SELECT `+domainColumns+`, d.payload_json FROM (SELECT d.*`+from+where+order+
+	rows, err := collect(s.db, `SELECT `+domainColumns+`, CASE WHEN d.domain='structures' THEN json_object('controller', json_extract(d.payload_json, '$.controller')) ELSE d.payload_json END FROM (SELECT d.*`+from+where+order+
 		` LIMIT :limit OFFSET :offset) d`+localeJoin(`'domain'`, domainID)+order,
 		func(row scanner) (v recWithPayload, err error) {
 			err = v.rec.scan(row, &v.payload)
@@ -757,7 +949,7 @@ func (s *Store) ListDomain(domain, q, itemID, lang string, page, limit int) (*Do
 		p.Records[i] = r.rec
 		payloads[i] = r.payload
 	}
-	if err := s.hydrateDomainIcons(p.Records, payloads, lang); err != nil {
+	if err := s.hydrateDomainIcons(p.Records, payloads); err != nil {
 		return nil, err
 	}
 	return p, nil
