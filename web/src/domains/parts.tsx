@@ -20,7 +20,7 @@ export function DomainSection({ title, children }: { title: TextKey; children: R
 export function Facts({ entries }: { entries: [TextKey, ReactNode][] }) {
   const t = useText()
   const valid = entries.filter(([, value]) => value != null && value !== '' && value !== false)
-  return valid.length ? <dl className="recipe-properties domain-facts">{valid.map(([key, value]) =>
+  return valid.length ? <dl className="domain-facts">{valid.map(([key, value]) =>
     <div key={key}><dt>{t(key)}</dt><dd>{value}</dd></div>)}</dl> : null
 }
 

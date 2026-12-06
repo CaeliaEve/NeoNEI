@@ -76,7 +76,22 @@ const propertyLabels: Record<string, TextKey> = {
   combineWithTrash: 'combineWithTrash', groupId: 'lootGroupId', groupName: 'lootGroup', trashGroup: 'trashGroup',
   amperage: 'amperage', enabled: 'enabled', specialValue: 'specialValue',
   lossChance: 'lossChance', tickChance: 'tickChance', toleranceType: 'toleranceType', effect: 'effect', special: 'special',
+  coal_casing_tier: 'coalCasingTier', chemplant_casing_tier: 'chemplantCasingTier',
+  space_elevator_module_tier: 'spaceElevatorTier', compression_tier: 'compressionTier',
+  fog_plasma_tier: 'fogPlasmaTier', fog_plasma_multistep: 'fogPlasmaMultistep',
+  fuel_value: 'fuelValue', fuel_type: 'fuelType', recycle: 'recycle', additives: 'additives',
+  no_gas: 'noGas', no_gas_circuit_config: 'noGasCircuit', research_station_data: 'researchData',
+  dissolution_tank_ratio: 'dissolutionRatio', instability: 'instability', temperature: 'temperature',
+  consumeCast: 'consumeCast', fermentationValue: 'fermentationValue', packagingTime: 'packagingTime',
+  lpCost: 'lpCost', bloodOrbTier: 'bloodOrbTier', orbLevel: 'orbLevel', radius: 'radius',
+  consumptionRate: 'consumptionRate', drainRate: 'drainRate', reagentAmount: 'reagentAmount',
+  processType: 'process',
 }
+const gtSemanticSpecialKeys = [
+  'coil_heat', 'coal_casing_tier', 'chemplant_casing_tier', 'space_elevator_module_tier',
+  'compression_tier', 'fog_plasma_tier', 'fuel_value', 'fuel_type', 'research_station_data',
+  'dissolution_tank_ratio',
+] as const
 const propertyUnits: Record<string, string> = { energyMj: 'MJ', energyRf: 'RF', coil_heat: 'K' }
 const namedValues: Record<string, Record<string, TextKey>> = {
   furnaceType: { blast_furnace: 'blastFurnace', smoker: 'smoker' },
@@ -90,13 +105,48 @@ export const ticks = (value: number, t: Translate) => t('ticks', { ticks: number
 const words = (value: string) => value.replace(/([A-Z])([A-Z][a-z])/g, '$1 $2').replace(/([a-z0-9])([A-Z])/g, '$1 $2').replaceAll('_', ' ')
 const title = (value: string) => words(value).replace(/\b[a-z]/g, letter => letter.toUpperCase())
 
-function propertyText(key: string, value: JsonValue, t: Translate): string {
-  if (typeof value === 'boolean' || (key === 'low_gravity' && (value === 0 || value === 1))) {
-    return t(value && (key === 'cleanroom' || key === 'low_gravity') ? 'required' : value ? 'yes' : 'no')
+function isDefaultProperty(key: string, value: JsonValue, adapter: string, data: Record<string, JsonValue>): boolean {
+  if (value === null) return true
+  if (typeof value === 'string') {
+    if (!value.trim()) return true
+    if (adapter === 'enderio' && key === 'bonusType' && value === 'MULTIPLY_OUTPUT') return true
+    if (adapter === 'ae2' && key === 'machine' && value === 'facade') return true
+    return false
+  }
+  if (typeof value === 'object') return Object.keys(value).length === 0
+  if (adapter === 'bloodmagic' && key === 'fillerChancePercent' && value === 0) return true
+  if (adapter === 'witchery' && (key === 'altarPower' || key === 'familiar' || key === 'dimension' || key === 'hatBonus') && value === 0) return true
+  if (key === 'specialValue') {
+    if (value === 0) return true
+    if (value === -200 && (data.cleanroom === true || data.cleanroom === 1)) return true
+    if (gtSemanticSpecialKeys.some(semantic => data[semantic] !== undefined && data[semantic] !== null && data[semantic] !== 0)) return true
+  }
+  switch (key) {
+    case 'enabled': return value === true
+    case 'amperage': return value === 1
+    case 'coil_heat':
+    case 'fusion_threshold': return value === 0
+    case 'cleanroom':
+    case 'low_gravity': return value === false || value === 0
+    case 'worldCrafting':
+    case 'combineWithTrash':
+    case 'fog_plasma_multistep':
+    case 'recycle':
+    case 'consumeCast': return value === false
+    default: return false
+  }
+}
+
+function propertyText(key: string, value: JsonValue, t: Translate, adapter = ''): string {
+  const requirement = key === 'cleanroom' || key === 'low_gravity'
+  if (typeof value === 'boolean' || (requirement && (value === 0 || value === 1))) {
+    return t(value && requirement ? 'required' : value ? 'yes' : 'no')
   }
   if (typeof value === 'number') {
     if (key === 'burnTimeTicks') return ticks(value, t)
     if (key === 'baseByproductChance') return formatChance(value)
+    if (key === 'amperage') return `${number(value)}A`
+    if (key === 'temperature' && adapter === 'tconstruct') return `${number(value)} °C`
     if (Object.hasOwn(propertyUnits, key)) return `${number(value)} ${propertyUnits[key]}`
     return number(value)
   }
@@ -105,8 +155,8 @@ function propertyText(key: string, value: JsonValue, t: Translate): string {
     const id = value.toLowerCase()
     return Object.hasOwn(values, id) ? t(values[id]) : title(value === value.toUpperCase() ? id : value)
   }
-  if (Array.isArray(value)) return value.map(entry => propertyText('', entry, t)).join(', ')
-  if (value && typeof value === 'object') return Object.entries(value).map(([k, v]) => `${k}: ${propertyText('', v, t)}`).join(', ')
+  if (Array.isArray(value)) return value.map(entry => propertyText('', entry, t, adapter)).join(', ')
+  if (value && typeof value === 'object') return Object.entries(value).map(([k, v]) => `${k}: ${propertyText('', v, t, adapter)}`).join(', ')
   if (typeof value === 'string' && key === 'toleranceType') return title(value)
   return typeof value === 'string' && key === 'type' ? words(value) : (value ?? '')
 }
@@ -125,15 +175,14 @@ export function PropertyList({ recipe, omit = [] }: { recipe: RecipeSummary; omi
       ? `${number(min)}–${number(max)}` : number(bound)])
   }
   if (recipe.adapter === 'vendingmachine') hidden.add('conditions')
-  const visible = entries.filter(([key, value]) =>
-    !hidden.has(key) && value !== null && value !== '' && !(Array.isArray(value) && !value.length))
+  const visible = entries.filter(([key, value]) => !hidden.has(key) && !isDefaultProperty(key, value, recipe.adapter, data))
   if (!visible.length) return null
   return (
     <dl className="recipe-properties">{visible.map(([key, value]) => (
       <div key={key}><dt>{Object.hasOwn(propertyLabels, key) ? t(propertyLabels[key]) : words(key)}</dt>
         <dd>{key === 'color' && typeof value === 'string' && /^#[\da-f]{6}$/i.test(value) &&
           <span className="swatch" style={{ backgroundColor: value }} aria-hidden="true" />}
-          <McText text={propertyText(key, value, t)} />
+          <McText text={propertyText(key, value, t, recipe.adapter)} />
         </dd>
       </div>
     ))}</dl>

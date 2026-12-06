@@ -361,10 +361,18 @@
   margin-bottom: 7px; border: 1px solid var(--bevel-lo); box-shadow: inset 1px 1px var(--divider);
 }
 .recipe-notes { display: grid; gap: 1px; color: var(--ink); background: var(--panel); overflow-wrap: anywhere; }
-.recipe-properties { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr)); gap: 4px 10px; padding: 6px 8px; border-top: 1px solid var(--divider); }
-.recipe-properties > div { min-width: 0; }
-.recipe-properties dt { font-size: 11px; color: var(--muted); text-transform: capitalize; }
-.recipe-properties dd { overflow-wrap: anywhere; }
+.recipe-properties {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px;
+  padding: 4px 8px; border-top: 1px solid var(--divider); background: var(--paper-alt);
+}
+.recipe-properties > div {
+  max-width: 100%; padding: 1px 6px; border: 1px solid var(--divider);
+  background: var(--paper); font-size: 11px; line-height: 1.35; overflow-wrap: anywhere;
+}
+.recipe-properties dt, .recipe-properties dd { display: inline; }
+.recipe-properties dt { color: var(--muted); text-transform: capitalize; }
+.recipe-properties dt::after { content: ' '; }
+.recipe-properties dd { color: var(--ink); font-family: var(--gui-font); }
 .swatch, .aspect i { display: inline-block; width: 10px; height: 10px; border: 1px solid #272128; margin-right: 4px; }
 .aspect-list { display: flex; flex-wrap: wrap; gap: 4px; }
 .aspect { display: inline-flex; align-items: center; padding: 1px 4px; border: 1px solid var(--divider); }
@@ -438,7 +446,13 @@ button.entry:hover { background: var(--button-hover); }
 
 .domain-section { min-width: 0; padding: 8px; margin-top: 8px; border: 1px solid var(--divider); background: var(--paper); }
 .domain-section > h2 { padding-bottom: 5px; }
-.domain-facts { border: 1px solid var(--divider); background: var(--paper-alt); }
+.domain-facts {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr)); gap: 4px 10px;
+  padding: 6px 8px; border: 1px solid var(--divider); background: var(--paper-alt);
+}
+.domain-facts > div { min-width: 0; }
+.domain-facts dt { font-size: 11px; color: var(--muted); text-transform: capitalize; }
+.domain-facts dd { overflow-wrap: anywhere; }
 .domain-section .domain-facts { margin-bottom: 5px; }
 .domain-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 185px), 1fr)); gap: 4px; }
 .domain-progression { display: grid; gap: 4px; }

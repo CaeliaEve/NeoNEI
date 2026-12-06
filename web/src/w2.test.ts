@@ -790,6 +790,51 @@ describe('adapter readouts and domain links', () => {
     ({ key, slot, kind: 'item', amount: 1, min: 1, max: 1, chance: 10000, role: 'result' })
   const choice = (key: string) => ({ key, amount: 1, chance: 10000, match: 'exact', consume: 'consume' })
 
+  test('leaves no property strip on recipes with only defaults or empty values', () => {
+    const defaults = recipe({ adapter: 'gt5u', properties: {
+      fake: false, enabled: true, amperage: 1, specialValue: 0, cleanroom: false, low_gravity: 0,
+      coil_heat: 0, fusion_threshold: 0, worldCrafting: false, combineWithTrash: false,
+      empty: {}, list: [], missing: null, blank: '  ',
+    } })
+    const card = renderWorkbench(createElement(RecipeCard, { recipe: defaults, entities: {} }))
+    expect(card).not.toContain('recipe-properties')
+  })
+
+  test('keeps non-default state and meaningful false and zero values while suppressing redundant adapter noise', () => {
+    const special = recipe({ adapter: 'gt5u', properties: {
+      enabled: false, amperage: 2, specialValue: -100, cleanroom: 1, low_gravity: true,
+      circuit: 0, customFlag: false, customCount: 0,
+    } })
+    const card = renderWorkbench(createElement(RecipeCard, { recipe: special, entities: {} }))
+    for (const [label, value] of [
+      ['Enabled', 'No'], ['Amperage', '2A'], ['Special value', '-100'], ['Cleanroom', 'Required'],
+      ['Low gravity', 'Required'], ['Circuit', '0'], ['custom Flag', 'No'], ['custom Count', '0'],
+    ]) expect(card).toContain(`<dt>${label}</dt><dd>${value}</dd>`)
+
+    const coal = recipe({ adapter: 'gt5u', properties: { enabled: true, amperage: 1, specialValue: 3, coal_casing_tier: 3 } })
+    const coalZh = renderWorkbench(createElement(PropertyList, { recipe: coal }), 'zh_CN')
+    expect(coalZh).toContain('<dt>CoAL 外壳等级</dt><dd>3</dd>')
+    expect(coalZh).not.toMatch(/特殊值|已启用|电流/)
+
+    const cleanroomFlag = recipe({ adapter: 'gt5u', properties: { cleanroom: true, specialValue: -200 } })
+    expect(renderWorkbench(createElement(PropertyList, { recipe: cleanroomFlag }), 'zh_CN')).not.toContain('特殊值')
+
+    const noise = [
+      recipe({ adapter: 'enderio', properties: { bonusType: 'MULTIPLY_OUTPUT' } }),
+      recipe({ adapter: 'ae2', properties: { machine: 'facade' } }),
+      recipe({ adapter: 'tconstruct', properties: { consumeCast: false } }),
+      recipe({ adapter: 'witchery', properties: { altarPower: 0, familiar: 0, dimension: 0, hatBonus: 0 } }),
+      recipe({ adapter: 'bloodmagic', properties: { fillerChancePercent: 0 } }),
+    ]
+    for (const item of noise) expect(renderWorkbench(createElement(PropertyList, { recipe: item }))).toBe('')
+
+    const tinkers = recipe({ adapter: 'tconstruct', properties: { consumeCast: true, temperature: 650 } })
+    const tinkersZh = renderWorkbench(createElement(PropertyList, { recipe: tinkers }), 'zh_CN')
+    expect(tinkersZh).toContain('<dt>消耗模具</dt><dd>是</dd>')
+    expect(tinkersZh).toContain('<dt>温度</dt><dd>650 °C</dd>')
+    expect(t('zh_CN', 'ticks', { ticks: 20, seconds: 1 })).toBe('20 tick（1 秒）')
+  })
+
   test('omits the raw LootBags drop table, summarizes the bag, and keeps all 108 outputs in a scrollable region', () => {
     const loot = recipe({ adapter: 'lootbags', outputs: Array.from({ length: 108 }, (_, index) => output(`i_drop${index}`, index)),
       properties: { drops: [{ internals: 'rawLootData' }], minItems: 2, maxItems: 5, rarity: 'RARE', maxWeight: 2500, combineWithTrash: true } })
@@ -835,7 +880,7 @@ describe('adapter readouts and domain links', () => {
       expect(en).toContain(`<dt>${label}</dt><dd>${value}</dd>`)
     }
     const zh = renderWorkbench(createElement(PropertyList, { recipe: binnie }), 'zh_CN')
-    for (const label of ['损耗概率', '每刻概率', '耐受类型', '效果']) expect(zh).toContain(`<dt>${label}</dt>`)
+    for (const label of ['损耗概率', '每 tick 概率', '耐受类型', '效果']) expect(zh).toContain(`<dt>${label}</dt>`)
     expect(renderWorkbench(createElement(PropertyList, { recipe: ic2 }), 'zh_CN')).toContain('<dt>特殊</dt><dd>Keep the container</dd>')
   })
 
