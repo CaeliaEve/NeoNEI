@@ -9,7 +9,7 @@ const GLINT_PERIOD_MS = 2600
 const GLINT_TILE = 96
 const MAX_ATLAS_CACHE = 64
 const MAX_ANIM_SHEET_SIDE = 2048
-const ANIM_CADENCE_MS = 50
+const MAX_ANIM_SHEETS = 4
 const useBrowserLayoutEffect = typeof document === 'undefined' ? useEffect : useLayoutEffect
 
 type DecodedAtlas = ImageBitmap | HTMLImageElement
@@ -140,7 +140,7 @@ function getGlintTile(): HTMLCanvasElement | null {
 }
 
 type SlotCoord = { x: number; y: number }
-type BakeTask = { sx: number; sy: number; dx: number; dy: number }
+type BakeTask = { sheet: number; sx: number; sy: number; dx: number; dy: number }
 type SlotEntry = {
   slotIndex: number
   x: number
@@ -149,7 +149,7 @@ type SlotEntry = {
   sx: number
   sy: number
   timeline: SpriteTimeline | null
-  bakedFrames: [number, number][] | null
+  bakedFrames: [number, number, number][] | null
   baked: boolean
   hasEffect: boolean
   lastFrame: number
@@ -170,8 +170,8 @@ type CanvasSurface = {
   maskCtx: CanvasRenderingContext2D | null
   glintCtx: CanvasRenderingContext2D | null
   glintPattern: CanvasPattern | null
-  animSheet: HTMLCanvasElement | null
-  animSheetCtx: CanvasRenderingContext2D | null
+  animSheets: HTMLCanvasElement[]
+  animSheetCtxs: CanvasRenderingContext2D[]
   animCellPx: number
 }
 
@@ -199,7 +199,7 @@ export function SpriteCanvas({ items, catalogId, animations, onUnavailable }: {
   const surfaceRef = useRef<CanvasSurface>({
     width: 0, height: 0, dpr: 1, coords: [], mainCtx: null,
     base: null, mask: null, glint: null, baseCtx: null, maskCtx: null, glintCtx: null, glintPattern: null,
-    animSheet: null, animSheetCtx: null, animCellPx: ICON_SIZE,
+    animSheets: [], animSheetCtxs: [], animCellPx: ICON_SIZE,
   })
   const runtimeRef = useRef<{
     slots: SlotEntry[]
@@ -211,7 +211,6 @@ export function SpriteCanvas({ items, catalogId, animations, onUnavailable }: {
     hasGlint: boolean
     animations: boolean
     nextAnimChange: number
-    lastAnimPaint: number
     rafId: number | null
     prepareAnimSheet: () => void
     redraw: (now: number, full: boolean) => void
@@ -219,7 +218,7 @@ export function SpriteCanvas({ items, catalogId, animations, onUnavailable }: {
     syncLoop: () => void
   }>({
     slots: [], animated: [], pinnedSrcs: new Set(), bakeBySrc: new Map(), bakedSlotsBySrc: new Map(), bakedSrcs: new Set(),
-    hasGlint: false, animations, nextAnimChange: Infinity, lastAnimPaint: -Infinity, rafId: null,
+    hasGlint: false, animations, nextAnimChange: Infinity, rafId: null,
     prepareAnimSheet: () => {}, redraw: () => {}, onResize: () => {}, syncLoop: () => {},
   })
 
@@ -272,13 +271,15 @@ export function SpriteCanvas({ items, catalogId, animations, onUnavailable }: {
     }
 
     const bakeAtlasIntoSheet = (src: string, img: DecodedAtlas) => {
-      if (!s.animSheetCtx || rt.bakedSrcs.has(src)) return
+      if (!s.animSheetCtxs.length || rt.bakedSrcs.has(src)) return
       const tasks = rt.bakeBySrc.get(src)
       if (!tasks || !tasks.length) return
       const cell = s.animCellPx
       for (const task of tasks) {
-        s.animSheetCtx.clearRect(task.dx, task.dy, cell, cell)
-        s.animSheetCtx.drawImage(img, task.sx, task.sy, TILE, TILE, task.dx, task.dy, cell, cell)
+        const sheetCtx = s.animSheetCtxs[task.sheet]
+        if (!sheetCtx) continue
+        sheetCtx.clearRect(task.dx, task.dy, cell, cell)
+        sheetCtx.drawImage(img, task.sx, task.sy, TILE, TILE, task.dx, task.dy, cell, cell)
       }
       rt.bakedSrcs.add(src)
       const group = rt.bakedSlotsBySrc.get(src)
@@ -296,14 +297,12 @@ export function SpriteCanvas({ items, catalogId, animations, onUnavailable }: {
         slot.baked = false
       }
       if (!rt.animations || !rt.animated.length || typeof document === 'undefined') {
-        if (s.animSheet) {
-          s.animSheet.width = 1
-          s.animSheet.height = 1
-        }
+        for (const sheet of s.animSheets) { sheet.width = 1; sheet.height = 1 }
+        s.animSheetCtxs = []
         return
       }
-      // Deduplicate all unique animated frames on this page into one compact GPU sheet
-      // so animation playback binds a single small texture instead of 20+ 2048x2048 atlases.
+      // Deduplicate all unique animated frames on this page into 1..4 compact GPU sheets
+      // so animation playback never switches between dozens of 2048x2048 atlases.
       const frameIndex = new Map<string, number>()
       const uniqueFrames: { src: string; sx: number; sy: number }[] = []
       const slotFrameIds: number[][] = []
@@ -328,39 +327,56 @@ export function SpriteCanvas({ items, catalogId, animations, onUnavailable }: {
       if (!total) return
       let cellPx = Math.min(TILE, Math.max(ICON_SIZE, Math.round(ICON_SIZE * s.dpr)))
       let maxPerSide = Math.floor(MAX_ANIM_SHEET_SIDE / cellPx)
-      if (total > maxPerSide * maxPerSide) {
+      let perSheetCap = maxPerSide * maxPerSide
+      if (total > perSheetCap) {
         cellPx = ICON_SIZE
         maxPerSide = Math.floor(MAX_ANIM_SHEET_SIDE / cellPx)
+        perSheetCap = maxPerSide * maxPerSide
       }
-      if (total > maxPerSide * maxPerSide) return
-      const cols = Math.min(maxPerSide, Math.ceil(Math.sqrt(total)))
-      const rows = Math.ceil(total / cols)
-      s.animSheet ??= document.createElement('canvas')
-      const sw = Math.max(1, cols * cellPx)
-      const sh = Math.max(1, rows * cellPx)
-      if (s.animSheet.width !== sw || s.animSheet.height !== sh) {
-        s.animSheet.width = sw
-        s.animSheet.height = sh
+      const sheetCount = Math.ceil(total / perSheetCap)
+      if (sheetCount > MAX_ANIM_SHEETS) return
+      const ctxs: CanvasRenderingContext2D[] = []
+      const sheetCols: number[] = []
+      for (let si = 0; si < sheetCount; si++) {
+        const countInSheet = Math.min(perSheetCap, total - si * perSheetCap)
+        const cols = Math.min(maxPerSide, Math.ceil(Math.sqrt(countInSheet)))
+        const rows = Math.ceil(countInSheet / cols)
+        sheetCols.push(cols)
+        const sheet = s.animSheets[si] ?? (s.animSheets[si] = document.createElement('canvas'))
+        const sw = Math.max(1, cols * cellPx)
+        const sh = Math.max(1, rows * cellPx)
+        if (sheet.width !== sw || sheet.height !== sh) {
+          sheet.width = sw
+          sheet.height = sh
+        }
+        const ctx = sheet.getContext('2d')
+        if (!ctx) { s.animSheetCtxs = []; return }
+        ctx.setTransform(1, 0, 0, 1, 0, 0)
+        ctx.imageSmoothingEnabled = false
+        ctxs.push(ctx)
       }
-      const ctx = s.animSheet.getContext('2d')
-      if (!ctx) return
-      ctx.setTransform(1, 0, 0, 1, 0, 0)
-      ctx.imageSmoothingEnabled = false
-      s.animSheetCtx = ctx
+      for (let si = sheetCount; si < s.animSheets.length; si++) {
+        s.animSheets[si].width = 1
+        s.animSheets[si].height = 1
+      }
+      s.animSheetCtxs = ctxs
       s.animCellPx = cellPx
 
-      const coordsById: [number, number][] = new Array(total)
+      const coordsById: [number, number, number][] = new Array(total)
       for (let id = 0; id < total; id++) {
-        const dx = (id % cols) * cellPx
-        const dy = Math.floor(id / cols) * cellPx
-        coordsById[id] = [dx, dy]
+        const si = Math.floor(id / perSheetCap)
+        const local = id % perSheetCap
+        const cols = sheetCols[si]
+        const dx = (local % cols) * cellPx
+        const dy = Math.floor(local / cols) * cellPx
+        coordsById[id] = [si, dx, dy]
         const f = uniqueFrames[id]
         let list = rt.bakeBySrc.get(f.src)
         if (!list) {
           list = []
           rt.bakeBySrc.set(f.src, list)
         }
-        list.push({ sx: f.sx, sy: f.sy, dx, dy })
+        list.push({ sheet: si, sx: f.sx, sy: f.sy, dx, dy })
       }
       for (let i = 0; i < rt.animated.length; i++) {
         const slot = rt.animated[i]
@@ -380,22 +396,22 @@ export function SpriteCanvas({ items, catalogId, animations, onUnavailable }: {
       }
     }
 
+    const drawBaked = (ctx: CanvasRenderingContext2D, slot: SlotEntry, frameIdx: number) => {
+      if (!slot.baked || !slot.bakedFrames || frameIdx < 0 || frameIdx >= slot.bakedFrames.length) return false
+      const [si, bx, by] = slot.bakedFrames[frameIdx]
+      const sheet = s.animSheets[si]
+      if (!sheet) return false
+      ctx.clearRect(slot.x, slot.y, ICON_SIZE, ICON_SIZE)
+      ctx.drawImage(sheet, bx, by, s.animCellPx, s.animCellPx, slot.x, slot.y, ICON_SIZE, ICON_SIZE)
+      return true
+    }
+
     const drawSlot = (ctx: CanvasRenderingContext2D, slot: SlotEntry, frameIdx: number, sx: number, sy: number) => {
-      if (slot.baked && slot.bakedFrames && s.animSheet && frameIdx >= 0 && frameIdx < slot.bakedFrames.length) {
-        const [bx, by] = slot.bakedFrames[frameIdx]
-        ctx.clearRect(slot.x, slot.y, ICON_SIZE, ICON_SIZE)
-        ctx.drawImage(s.animSheet, bx, by, s.animCellPx, s.animCellPx, slot.x, slot.y, ICON_SIZE, ICON_SIZE)
-        return true
-      }
+      if (drawBaked(ctx, slot, frameIdx)) return true
       const img = getAtlasImage(slot.src, onImageLoad)
       if (!img) return false
       if (slot.bakedFrames && !rt.bakedSrcs.has(slot.src)) bakeAtlasIntoSheet(slot.src, img)
-      if (slot.baked && slot.bakedFrames && s.animSheet && frameIdx >= 0 && frameIdx < slot.bakedFrames.length) {
-        const [bx, by] = slot.bakedFrames[frameIdx]
-        ctx.clearRect(slot.x, slot.y, ICON_SIZE, ICON_SIZE)
-        ctx.drawImage(s.animSheet, bx, by, s.animCellPx, s.animCellPx, slot.x, slot.y, ICON_SIZE, ICON_SIZE)
-        return true
-      }
+      if (drawBaked(ctx, slot, frameIdx)) return true
       ctx.clearRect(slot.x, slot.y, ICON_SIZE, ICON_SIZE)
       ctx.drawImage(img, sx, sy, TILE, TILE, slot.x, slot.y, ICON_SIZE, ICON_SIZE)
       return true
@@ -444,7 +460,6 @@ export function SpriteCanvas({ items, catalogId, animations, onUnavailable }: {
         targetCtx.clearRect(0, 0, s.width, s.height)
         if (rt.hasGlint && s.maskCtx) s.maskCtx.clearRect(0, 0, s.width, s.height)
         rt.nextAnimChange = Infinity
-        rt.lastAnimPaint = now
         for (const slot of rt.slots) {
           let sx = slot.sx, sy = slot.sy, frameIdx = -1
           if (rt.animations && slot.timeline) {
@@ -468,12 +483,7 @@ export function SpriteCanvas({ items, catalogId, animations, onUnavailable }: {
         return
       }
 
-      if (now - rt.lastAnimPaint < ANIM_CADENCE_MS) return
-      const animDue = rt.animations && rt.animated.length > 0 && now >= rt.nextAnimChange
-      if (!animDue && !rt.hasGlint) return
-      rt.lastAnimPaint = now
-
-      if (animDue) {
+      if (rt.animations && rt.animated.length > 0 && now >= rt.nextAnimChange) {
         rt.nextAnimChange = Infinity
         for (const slot of rt.animated) {
           if (now >= slot.next && slot.timeline) {
@@ -551,7 +561,6 @@ export function SpriteCanvas({ items, catalogId, animations, onUnavailable }: {
     const onVisibility = () => {
       if (document.visibilityState === 'visible') {
         rt.nextAnimChange = -Infinity
-        rt.lastAnimPaint = -Infinity
         for (const slot of rt.animated) slot.next = -Infinity
       }
       rt.syncLoop()
@@ -575,7 +584,9 @@ export function SpriteCanvas({ items, catalogId, animations, onUnavailable }: {
       for (const callbacks of atlasListeners.values()) callbacks.delete(onImageLoad)
       pinAtlasSet(rt.pinnedSrcs, new Set())
       rt.pinnedSrcs = new Set()
-      if (s.animSheet) { s.animSheet.width = 0; s.animSheet.height = 0 }
+      for (const sheet of s.animSheets) { sheet.width = 0; sheet.height = 0 }
+      s.animSheets = []
+      s.animSheetCtxs = []
     }
   }, [onUnavailable])
 

@@ -20,6 +20,7 @@ import (
 const iconSize, atlasSide = 64, 2048
 const cellsPerSide = atlasSide / iconSize
 const cellsPerSheet = cellsPerSide * cellsPerSide
+const maxAnimUniqueFrames = 128
 
 type position struct{ atlas, x, y int }
 
@@ -93,7 +94,7 @@ func packAtlases(inputs []string, dir string, animations map[string]dump.SpriteA
 			continue
 		}
 		seen := make(map[string]bool)
-		keys := make([]string, 0, min(64, len(anim.Frames)))
+		keys := make([]string, 0, min(maxAnimUniqueFrames, len(anim.Frames)))
 		for _, key := range anim.Frames {
 			if !seen[key] {
 				seen[key] = true
@@ -103,7 +104,7 @@ func packAtlases(inputs []string, dir string, animations map[string]dump.SpriteA
 		if !seen[base] {
 			keys = append(keys, base)
 		}
-		if len(keys) > min(64, cellsPerSheet) || slices.ContainsFunc(keys, func(key string) bool {
+		if len(keys) > min(maxAnimUniqueFrames, cellsPerSheet) || slices.ContainsFunc(keys, func(key string) bool {
 			_, claimed := frameToBase[key]
 			return claimed
 		}) {

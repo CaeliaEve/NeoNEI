@@ -117,3 +117,51 @@ func TestPackAtlasesOrdersAnimationsByKeyOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestPackAtlasesSupports103FrameAnimation(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "icons.tar")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	var tile bytes.Buffer
+	if err := png.Encode(&tile, image.NewNRGBA(image.Rect(0, 0, 1, 1))); err != nil {
+		t.Fatal(err)
+	}
+	tw := tar.NewWriter(f)
+	frames := make([]string, 103)
+	times := make([]int, 103)
+	for i := range frames {
+		if i == 0 {
+			frames[i] = "t_spin"
+		} else {
+			frames[i] = fmt.Sprintf("t_spin_f%02d", i)
+		}
+		times[i] = 50
+		if err := tw.WriteHeader(&tar.Header{Name: frames[i] + ".png", Mode: 0644, Size: int64(tile.Len())}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write(tile.Bytes()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := errors.Join(tw.Close(), f.Close()); err != nil {
+		t.Fatal(err)
+	}
+	positions, count, err := packAtlases([]string{path}, filepath.Join(dir, "atlases"), map[string]dump.SpriteAnimation{
+		"t_spin": {Frames: frames, FrameTimesMs: times},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 || len(positions) != 103 {
+		t.Fatalf("got %d positions across %d sheets, want 103 on 1 sheet", len(positions), count)
+	}
+	for _, key := range frames {
+		if got := positions[key]; got.atlas != 0 {
+			t.Fatalf("frame %s landed on atlas %d, want 0", key, got.atlas)
+		}
+	}
+}
