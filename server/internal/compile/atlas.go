@@ -2,6 +2,7 @@ package compile
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"image"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/CaeliaEve/NeoNEI/server/internal/dump"
 )
@@ -26,7 +28,7 @@ type alphaSheet struct{ *image.NRGBA }
 
 func (alphaSheet) Opaque() bool { return false }
 
-func packAtlases(inputs []string, dir string, animations map[string]dump.SpriteAnimation) (map[string]position, int, error) {
+func packAtlases(inputs []string, dir string, animations map[string]dump.SpriteAnimation, keyOrder map[string]int) (map[string]position, int, error) {
 	if err := os.Mkdir(dir, 0755); err != nil {
 		return nil, 0, err
 	}
@@ -138,7 +140,22 @@ func packAtlases(inputs []string, dir string, animations map[string]dump.SpriteA
 			return positions, count, err
 		}
 	}
-	for _, base := range slices.Sorted(maps.Keys(pending)) {
+	pendingBases := slices.Collect(maps.Keys(pending))
+	slices.SortFunc(pendingBases, func(a, b string) int {
+		oa, oka := keyOrder[a]
+		ob, okb := keyOrder[b]
+		if oka != okb {
+			if oka {
+				return -1
+			}
+			return 1
+		}
+		if oa != ob {
+			return cmp.Compare(oa, ob)
+		}
+		return strings.Compare(a, b)
+	})
+	for _, base := range pendingBases {
 		group := pending[base]
 		if sheet != nil && cell+len(group) > cellsPerSheet {
 			if err := flush(); err != nil {

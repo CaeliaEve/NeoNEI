@@ -120,7 +120,7 @@ export function OreGroupIndex({ mode }: { mode: 'ores' | 'groups' }) {
               </header>
               <QueryState result={memberResult}>
                 {memberData && (memberData.items.length
-                  ? <div className="m1-slots-well"><ItemGrid items={memberData.items} /></div>
+                  ? <div className="m1-slots-well"><ItemGrid items={memberData.items} canvasSprites /></div>
                   : <p className="panel-message">{t('noMembers')}</p>)}
               </QueryState>
               <footer className="m1-detail-foot">
@@ -152,7 +152,7 @@ export function OreGroupView({ mode, id }: { mode: 'ores' | 'groups'; id: string
     {name && !isUuidGroupKey(id) && <div className="item-key">{id}</div>}
     <QueryState result={result}>
       {data && <>
-        {data.items.length ? <div className="members-grid"><ItemGrid items={data.items} /></div>
+        {data.items.length ? <div className="members-grid"><ItemGrid items={data.items} canvasSprites /></div>
           : <p className="panel-message">{t('noMembers')}</p>}
         {lastPage(data) > 1 && <Pager data={data} onPage={next => updateQuery({ page: next === 1 ? null : next })} />}
       </>}

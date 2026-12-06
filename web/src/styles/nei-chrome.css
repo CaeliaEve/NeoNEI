@@ -123,7 +123,7 @@ select:disabled { opacity: .72; }
   border: 2px solid #ffdf73;
   pointer-events: none;
 }
-.item-sprite { position: relative; display: inline-block; flex: none; vertical-align: middle; pointer-events: none; }
+.item-sprite { position: relative; display: inline-block; flex: none; vertical-align: middle; pointer-events: none; contain: layout style paint; }
 .sprite-pixels {
   display: block;
   width: 100%;

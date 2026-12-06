@@ -78,7 +78,11 @@ func Compile(opts Options) (*Result, error) {
 		}
 	}()
 
-	positions, atlasCount, err := packAtlases(inputs, filepath.Join(staging, "atlases"), animations)
+	iconOrder, err := readIconPackingOrder(opts.DumpDir)
+	if err != nil {
+		return nil, fmt.Errorf("read icon order: %w", err)
+	}
+	positions, atlasCount, err := packAtlases(inputs, filepath.Join(staging, "atlases"), animations, iconOrder)
 	if err != nil {
 		return nil, fmt.Errorf("pack icons: %w", err)
 	}
@@ -134,6 +138,42 @@ func readAnimations(opts Options) (map[string]dump.SpriteAnimation, error) {
 		}
 	}
 	return animations, nil
+}
+
+// readIconPackingOrder maps icon keys to their NEI browsing order so animated
+// frames for consecutive items pack onto the same atlas sheets instead of
+// scattering randomly by SHA-256 hash.
+func readIconPackingOrder(dumpDir string) (map[string]int, error) {
+	order := make(map[string]int)
+	set := func(key string, rank int) {
+		if key == "" {
+			return
+		}
+		if prev, exists := order[key]; !exists || rank < prev {
+			order[key] = rank
+		}
+	}
+	if err := dump.StreamItems(dumpDir, func(it dump.Item) error {
+		set(it.IconKey, it.NEIOrder)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	fluidRank := 1_000_000_000
+	if err := dump.StreamFluids(dumpDir, func(fl dump.Fluid) error {
+		set(fl.IconKey, fluidRank)
+		fluidRank++
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	if err := dump.StreamCategories(dumpDir, func(cat dump.Category) error {
+		set(cat.IconKey, 1_500_000_000+cat.Order)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return order, nil
 }
 
 func reserveSnapshot(root, base string) (id, temp string, err error) {

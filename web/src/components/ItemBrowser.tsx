@@ -15,10 +15,10 @@ const MAX_CACHE = 96
 const pageCache = new Map<string, ItemPage>()
 const inflight = new Map<string, Promise<ItemPage>>()
 
-function warmAtlases(catalogId: string, data: ItemPage) {
+function warmAtlases(catalogId: string, data: ItemPage, prefetch = false) {
   if (!catalogId || typeof Image === 'undefined') return
   for (const item of data.items) {
-    if (item.iconAtlas != null) warmAtlasImage(atlasUrl(item.iconAtlas, catalogId))
+    if (item.iconAtlas != null) warmAtlasImage(atlasUrl(item.iconAtlas, catalogId), prefetch)
   }
 }
 
@@ -30,23 +30,23 @@ function getCachedPage(key: string): ItemPage | undefined {
   return hit
 }
 
-function putCachedPage(key: string, data: ItemPage, catalogId = '') {
+function putCachedPage(key: string, data: ItemPage, catalogId = '', prefetch = false) {
   pageCache.delete(key)
   pageCache.set(key, data)
   if (pageCache.size > MAX_CACHE) {
     const oldest = pageCache.keys().next().value
     if (oldest !== undefined) pageCache.delete(oldest)
   }
-  warmAtlases(catalogId, data)
+  warmAtlases(catalogId, data, prefetch)
 }
 
-function loadCachedPage(key: string, catalogId: string, params: Parameters<typeof api.items>[0]): Promise<ItemPage> {
+function loadCachedPage(key: string, catalogId: string, params: Parameters<typeof api.items>[0], prefetch = false): Promise<ItemPage> {
   const cached = getCachedPage(key)
   if (cached) return Promise.resolve(cached)
   const existing = inflight.get(key)
   if (existing) return existing
   const promise = api.items(params).then(data => {
-    putCachedPage(key, data, catalogId)
+    putCachedPage(key, data, catalogId, prefetch)
     return data
   }).finally(() => { inflight.delete(key) })
   inflight.set(key, promise)
@@ -327,7 +327,7 @@ export function ItemBrowser({ drawerOpen, onDrawerClose }: { drawerOpen?: boolea
     for (const target of targets) {
       if (budget-- <= 0) break
       const targetKey = keyFor(target)
-      void loadCachedPage(targetKey, catalogId, { q, exclude, mod, ore, kind, sort, page: target, lang, limit })
+      void loadCachedPage(targetKey, catalogId, { q, exclude, mod, ore, kind, sort, page: target, lang, limit }, true)
         .catch(() => { /* Prefetch is best-effort. */ })
     }
   }, [pageKey, activeData, last, waiting]) // eslint-disable-line react-hooks/exhaustive-deps

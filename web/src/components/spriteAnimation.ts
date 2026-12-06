@@ -67,6 +67,9 @@ const visible = new Set<Playback>()
 let observer: IntersectionObserver | undefined
 let frame: number | undefined
 let nextChange = Infinity
+let lastDensePaint = -Infinity
+const DENSE_DOM_THRESHOLD = 20
+const DENSE_DOM_CADENCE_MS = 50
 
 function paint(sprite: Playback, now: number) {
   const { element, timeline, scale } = sprite
@@ -91,7 +94,9 @@ function syncClock() {
 function tick(now: number) {
   frame = undefined
   if (document.visibilityState !== 'visible') return
-  if (now >= nextChange) {
+  const throttled = visible.size > DENSE_DOM_THRESHOLD && now - lastDensePaint < DENSE_DOM_CADENCE_MS
+  if (!throttled && now >= nextChange) {
+    if (visible.size > DENSE_DOM_THRESHOLD) lastDensePaint = now
     nextChange = Infinity
     for (const sprite of visible) {
       if (now >= sprite.next) paint(sprite, now)
@@ -104,6 +109,7 @@ function tick(now: number) {
 function visibilityChanged() {
   if (document.visibilityState === 'visible') {
     nextChange = -Infinity
+    lastDensePaint = -Infinity
     for (const sprite of visible) sprite.next = -Infinity
   }
   syncClock()
