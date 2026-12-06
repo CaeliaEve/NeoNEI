@@ -1,6 +1,7 @@
-import { useId, useState } from 'react'
+import { useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
 import { api } from '../api/client'
 import type { CategorySummary } from '../api/types'
+import { consumeWheelStep, type WheelState } from '../components/ItemBrowser'
 import { ItemSprite } from '../components/ItemSprite'
 import { McText } from '../components/McText'
 import {
@@ -11,6 +12,8 @@ import type { TextKey } from '../i18n'
 import { RecipeCard } from '../recipes/RecipeCard'
 import { categoryPath, pageNumber } from '../routes'
 import { useCatalog, useResource, useText } from '../state'
+
+const useClientLayoutEffect = typeof document === 'undefined' ? useEffect : useLayoutEffect
 
 export function filterCategories(categories: CategorySummary[], input: string, adapter: string) {
   const term = input.trim().toLowerCase()
@@ -23,15 +26,67 @@ export function formatCompactCount(count: number): string {
   return String(count)
 }
 
-const adapterSectionSpecs: { id: string; label: TextKey; adapters?: readonly string[] }[] = [
-  { id: 'gt5u', label: 'catGroupGt5u', adapters: ['gt5u'] },
-  { id: 'vanilla', label: 'catGroupVanilla', adapters: ['vanilla_crafting'] },
-  { id: 'ae2', label: 'catGroupAe2', adapters: ['ae2'] },
-  { id: 'tc4', label: 'catGroupTc4', adapters: ['tc4'] },
-  { id: 'forestry', label: 'catGroupForestry', adapters: ['forestry', 'gendustry', 'binnie'] },
-  { id: 'tconstruct', label: 'catGroupTinkers', adapters: ['tconstruct'] },
-  { id: 'magic', label: 'catGroupMagic', adapters: ['botania', 'bloodmagic', 'witchery'] },
-  { id: 'other', label: 'catGroupOther' },
+export function computeTileGridCapacity(width: number, height: number, minTileWidth = 100, tileHeight = 98, gap = 6) {
+  const cols = Math.max(2, Math.floor((width + gap) / (minTileWidth + gap)))
+  const rows = height > 0 ? Math.max(2, Math.floor((height + gap) / (tileHeight + gap))) : 5
+  return { cols, rows, pageSize: Math.min(100, cols * rows) }
+}
+
+export function usePagedTileGrid(totalPages: number, page: number, onPage: (next: number) => void, invertWheel: boolean) {
+  const stageRef = useRef<HTMLDivElement>(null)
+  const wheelState = useRef<WheelState>({ accum: 0, lastAt: -Infinity, lastTouchAt: -Infinity })
+  const [grid, setGrid] = useState({ cols: 7, pageSize: 35 })
+  const [layoutReady, setLayoutReady] = useState(typeof document === 'undefined')
+
+  useClientLayoutEffect(() => {
+    const el = stageRef.current
+    if (!el) return
+    const measure = () => {
+      const width = el.clientWidth
+      if (!width) return
+      const locked = typeof window !== 'undefined' && window.matchMedia('(min-width: 1120px)').matches
+      const next = computeTileGridCapacity(width, locked ? el.clientHeight : 0)
+      setGrid(prev => prev.cols === next.cols && prev.pageSize === next.pageSize ? prev : { cols: next.cols, pageSize: next.pageSize })
+      setLayoutReady(true)
+    }
+    measure()
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(measure)
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [])
+
+  const onWheel = useEffectEvent((event: WheelEvent) => {
+    if (totalPages <= 1) return
+    if (typeof window !== 'undefined' && !window.matchMedia('(min-width: 1120px)').matches) return
+    const step = consumeWheelStep(event, wheelState.current, performance.now())
+    event.preventDefault()
+    if (!step) return
+    const delta = invertWheel ? -step : step
+    const next = (((page - 1 + delta) % totalPages) + totalPages) % totalPages + 1
+    if (next !== page) onPage(next)
+  })
+
+  useEffect(() => {
+    const el = stageRef.current
+    if (!el) return
+    const listener = (event: WheelEvent) => onWheel(event)
+    el.addEventListener('wheel', listener, { passive: false })
+    return () => el.removeEventListener('wheel', listener)
+  }, [])
+
+  return { stageRef, cols: grid.cols, pageSize: grid.pageSize, layoutReady }
+}
+
+const adapterSectionSpecs: { id: string; label: TextKey; pill: TextKey; adapters?: readonly string[] }[] = [
+  { id: 'gt5u', label: 'catGroupGt5u', pill: 'catPillGt5u', adapters: ['gt5u'] },
+  { id: 'vanilla', label: 'catGroupVanilla', pill: 'catPillVanilla', adapters: ['vanilla_crafting'] },
+  { id: 'ae2', label: 'catGroupAe2', pill: 'catPillAe2', adapters: ['ae2'] },
+  { id: 'tc4', label: 'catGroupTc4', pill: 'catPillTc4', adapters: ['tc4'] },
+  { id: 'forestry', label: 'catGroupForestry', pill: 'catPillForestry', adapters: ['forestry', 'gendustry', 'binnie'] },
+  { id: 'tconstruct', label: 'catGroupTinkers', pill: 'catPillTinkers', adapters: ['tconstruct'] },
+  { id: 'magic', label: 'catGroupMagic', pill: 'catPillMagic', adapters: ['botania', 'bloodmagic', 'witchery'] },
+  { id: 'other', label: 'catGroupOther', pill: 'catPillOther' },
 ]
 
 export function groupCategoriesByAdapter(categories: CategorySummary[], sortHot = true) {
@@ -48,82 +103,103 @@ export function groupCategoriesByAdapter(categories: CategorySummary[], sortHot 
       ? [...items].sort((a, b) => b.recipeCount - a.recipeCount || a.order - b.order)
       : items
     const totalRecipes = ordered.reduce((sum, entry) => sum + entry.recipeCount, 0)
-    return [{ id: spec.id, label: spec.label, items: ordered, totalRecipes }]
+    return [{ id: spec.id, label: spec.label, pill: spec.pill, items: ordered, totalRecipes }]
   })
 }
 
 export function CategoryIndex() {
-  const { catalogId, lang } = useCatalog()
+  const { catalogId, lang, invertWheel } = useCatalog()
   const t = useText()
   const result = useResource(['categories', lang], signal => api.categories(lang, signal), catalogId)
   const [input, setInput] = useState('')
   const [adapter, setAdapter] = useState('')
+  const [group, setGroup] = useState('')
   const [hideEmpty, setHideEmpty] = useState(true)
   const [sortHot, setSortHot] = useState(true)
-  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
+  const [page, setPage] = useState(1)
+
   const categories = result.data?.categories ?? []
   const adapters = [...new Set(categories.map(category => category.adapter))].filter(Boolean).sort()
   const baseMatched = filterCategories(categories, input, adapter)
   const matched = hideEmpty ? baseMatched.filter(category => category.recipeCount > 0) : baseMatched
   const sections = groupCategoriesByAdapter(matched, sortHot)
+  const activeSection = group ? sections.find(s => s.id === group) : undefined
+  const pool = activeSection
+    ? activeSection.items
+    : sortHot
+      ? [...matched].sort((a, b) => b.recipeCount - a.recipeCount || a.order - b.order)
+      : matched
 
-  return <>
+  const totalPagesRef = useRef(1)
+  const { stageRef, cols, pageSize } = usePagedTileGrid(totalPagesRef.current, page, setPage, invertWheel)
+  const totalPages = Math.max(1, Math.ceil(pool.length / pageSize))
+  totalPagesRef.current = totalPages
+  const safePage = Math.min(page, totalPages)
+  const pageItems = pool.slice((safePage - 1) * pageSize, safePage * pageSize)
+  const paging = { page: safePage, limit: pageSize, total: pool.length }
+
+  return <div className="paged-index-page">
     <div className="idx-bar">
       <input type="search" className="idx-search-input" aria-label={t('filterCategories')} placeholder={t('filterCategories')}
-        value={input} onChange={event => setInput(event.target.value)} />
-      <select aria-label={t('adapter')} value={adapter} onChange={event => setAdapter(event.target.value)}>
+        value={input} onChange={event => { setInput(event.target.value); setPage(1) }} />
+      <select aria-label={t('adapter')} value={adapter} onChange={event => { setAdapter(event.target.value); setGroup(''); setPage(1) }}>
         <option value="">{t('allAdapters')}</option>
         {adapters.map(id => <option key={id}>{id}</option>)}
       </select>
       <button type="button" className={`nei-button mini${sortHot ? ' selected' : ''}`} aria-pressed={sortHot}
-        onClick={() => setSortHot(hot => !hot)}>
+        onClick={() => { setSortHot(hot => !hot); setPage(1) }}>
         {t(sortHot ? 'sortByRecipes' : 'sortDefault')}
       </button>
       <button type="button" className={`nei-button mini${hideEmpty ? ' selected' : ''}`} aria-pressed={hideEmpty}
-        onClick={() => setHideEmpty(value => !value)}>
+        onClick={() => { setHideEmpty(value => !value); setPage(1) }}>
         {t('hideEmptyCategories')}
       </button>
       {result.data && <span className="idx-count" role="status">{t('matchedCategories', {
         count: matched.length.toLocaleString(), total: categories.length.toLocaleString(),
       })}</span>}
+      {totalPages > 1 && <Pager data={paging} compact onPage={setPage} />}
     </div>
-    <QueryState result={result} empty={result.data?.categories.length === 0 ? t('noCategories') : undefined}>
-      <div className="tile-sections">
-        {sections.map(section => {
-          const isCollapsed = !!collapsed[section.id]
-          const leadIcon = section.items.find(item => item.iconAtlas != null) ?? section.items[0]
-          return (
-            <section className="tile-section" key={section.id}>
-              <button type="button" className="sec-head" aria-expanded={!isCollapsed}
-                onClick={() => setCollapsed(prev => ({ ...prev, [section.id]: !prev[section.id] }))}>
-                <span aria-hidden="true">{isCollapsed ? '▸' : '▾'}</span>
-                {leadIcon && <ItemSprite icon={leadIcon} catalogId={catalogId} size={16} category />}
-                <span>{t(section.label)}</span>
-                <span className="sec-meta">{t('sectionStats', {
-                  cats: section.items.length.toLocaleString(),
-                  recipes: section.totalRecipes.toLocaleString(),
-                })}</span>
-              </button>
-              {!isCollapsed && <div className="tile-wall">
-                {section.items.map(category => (
-                  <Link to={categoryPath(category.id)} key={category.id}
-                    className={`block-tile${category.recipeCount === 0 ? ' zero-tile' : ''}`}
-                    title={`${category.plainName} (${category.adapter}) · ${category.recipeCount.toLocaleString()}`}>
-                    <span className="tile-badge">{formatCompactCount(category.recipeCount)}</span>
-                    <span className="tile-pedestal">
-                      <ItemSprite icon={category} catalogId={catalogId} size={32} category />
-                    </span>
-                    <span className="tile-title"><McText text={category.name} /></span>
-                  </Link>
-                ))}
-              </div>}
-            </section>
-          )
-        })}
-      </div>
-      {result.data && matched.length === 0 && <p className="panel-message">{t('noMatches')}</p>}
-    </QueryState>
-  </>
+
+    {sections.length > 1 && <div className="cat-group-bar" role="group" aria-label={t('categories')}>
+      <button type="button" className={`nei-button mini${!activeSection ? ' selected' : ''}`} aria-pressed={!activeSection}
+        onClick={() => { setGroup(''); setPage(1) }}>
+        {t('all')} <span className="pill-cnt">{matched.length.toLocaleString()}</span>
+      </button>
+      {sections.map(section => {
+        const active = activeSection?.id === section.id
+        return (
+          <button key={section.id} type="button" className={`nei-button mini${active ? ' selected' : ''}`}
+            aria-pressed={active} title={t(section.label)}
+            onClick={() => { setGroup(active ? '' : section.id); setPage(1) }}>
+            {t(section.pill)} <span className="pill-cnt">{section.items.length.toLocaleString()}</span>
+          </button>
+        )
+      })}
+    </div>}
+
+    <div className="tile-wall-stage" ref={stageRef}>
+      <QueryState result={result} empty={result.data?.categories.length === 0 ? t('noCategories') : undefined}>
+        {pageItems.length > 0 ? <div className="tile-wall paged-wall" style={{ '--tile-cols': cols } as CSSProperties}>
+          {pageItems.map(category => (
+            <Link to={categoryPath(category.id)} key={category.id}
+              className={`block-tile${category.recipeCount === 0 ? ' zero-tile' : ''}`}
+              title={`${category.plainName} (${category.adapter}) · ${category.recipeCount.toLocaleString()}`}>
+              <span className="tile-badge">{formatCompactCount(category.recipeCount)}</span>
+              <span className="tile-pedestal">
+                <ItemSprite icon={category} catalogId={catalogId} size={32} category />
+              </span>
+              <span className="tile-title"><McText text={category.name} /></span>
+            </Link>
+          ))}
+        </div> : result.data && <p className="panel-message">{t('noMatches')}</p>}
+      </QueryState>
+    </div>
+
+    {result.data && pool.length > 0 && <footer className="paged-index-foot">
+      <span>{t('wheelPageHint')}</span>
+      {totalPages > 1 && <Pager data={paging} compact onPage={setPage} />}
+    </footer>}
+  </div>
 }
 
 export function CategoryView({ id }: { id: string }) {

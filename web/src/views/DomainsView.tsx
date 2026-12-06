@@ -1,6 +1,6 @@
-import { useEffect, type ComponentType } from 'react'
+import { useEffect, useRef, type ComponentType, type CSSProperties } from 'react'
 import { api } from '../api/client'
-import type { DomainCount, DomainSummary } from '../api/types'
+import type { DomainCount, DomainPage, DomainSummary } from '../api/types'
 import { ItemSprite } from '../components/ItemSprite'
 import { McText } from '../components/McText'
 import { BreadcrumbBar, lastPage, Link, Pager, PanelTitle, QueryState } from '../components/Ui'
@@ -11,7 +11,7 @@ import { RefList, type DomainProps } from '../domains/parts'
 import { domainName, shortDomainName, type domainKeys } from '../i18n'
 import { domainPath, pageNumber } from '../routes'
 import { readStorage, useCatalog, useDebounced, useResource, useText, writeStorage } from '../state'
-import { formatCompactCount } from './CategoryView'
+import { formatCompactCount, usePagedTileGrid } from './CategoryView'
 
 const views = {
   gt_materials: GtMaterials, gt_circuits: GtCircuits, gt_oreveins: GtOreVeins, gt_small_ores: GtSmallOres, gt_underground_fluids: GtUndergroundFluids,
@@ -49,9 +49,20 @@ function DomainVisual({ icon, color, fallbackIcon, catalogId, size }: {
 }
 
 const domainListCache = new Map<string, DomainCount[]>()
+const MAX_PAGE_CACHE = 48
+const domainPageCache = new Map<string, DomainPage>()
+
+function putDomainPage(key: string, data: DomainPage) {
+  domainPageCache.delete(key)
+  domainPageCache.set(key, data)
+  if (domainPageCache.size > MAX_PAGE_CACHE) {
+    const oldest = domainPageCache.keys().next().value
+    if (oldest !== undefined) domainPageCache.delete(oldest)
+  }
+}
 
 function DomainBrowser({ requestedDomain }: { requestedDomain?: string }) {
-  const { catalogId, lang, query, updateQuery } = useCatalog()
+  const { catalogId, lang, query, updateQuery, invertWheel } = useCatalog()
   const t = useText()
   const cachedDomains = domainListCache.get(catalogId)
   const domainsResult = useResource(
@@ -83,17 +94,43 @@ function DomainBrowser({ requestedDomain }: { requestedDomain?: string }) {
   const raw = query.get('q') ?? ''
   const q = useDebounced(raw.trim())
   const waiting = q !== raw.trim()
+  const changePage = (next: number) => updateQuery({ page: next === 1 ? null : next })
+
+  const totalPagesRef = useRef(1)
+  const { stageRef, cols, pageSize, layoutReady } = usePagedTileGrid(totalPagesRef.current, page, changePage, invertWheel)
+  const cacheKey = `${catalogId}|${activeDomain}|${q}|${item}|${page}|${pageSize}|${lang}`
+  const cachedPage = layoutReady && activeDomain && !waiting ? domainPageCache.get(cacheKey) : undefined
   const recordsResult = useResource(
-    activeDomain && !waiting ? ['domain', activeDomain, q, item, page, lang] : null,
-    signal => api.domain(activeDomain, { page, limit: 60, lang, item, q }, signal),
+    !cachedPage && layoutReady && activeDomain && !waiting ? ['domain', activeDomain, q, item, page, pageSize, lang] : null,
+    async signal => {
+      const data = await api.domain(activeDomain, { page, limit: pageSize, lang, item, q }, signal)
+      if (catalogId) putDomainPage(cacheKey, data)
+      return data
+    },
     catalogId,
     ['domain-browser'],
   )
   const linkedFilter = useResource(item ? ['item', item, lang] : null, signal => api.item(item, lang, signal), catalogId)
-  const recordData = recordsResult.data ?? recordsResult.previousData
-  const changePage = (next: number) => updateQuery({ page: next === 1 ? null : next })
+  const recordData = cachedPage ?? recordsResult.data ?? recordsResult.previousData
+  const totalPages = recordData ? lastPage(recordData) : 1
+  totalPagesRef.current = totalPages
 
-  return <>
+  // Warm adjacent page silently so mouse-wheel paging feels instant.
+  useEffect(() => {
+    if (!catalogId || !layoutReady || !activeDomain || waiting || !recordData || totalPages <= 1) return
+    const nextPage = page < totalPages ? page + 1 : 1
+    const nextKey = `${catalogId}|${activeDomain}|${q}|${item}|${nextPage}|${pageSize}|${lang}`
+    if (domainPageCache.has(nextKey)) return
+    const controller = new AbortController()
+    void api.domain(activeDomain, { page: nextPage, limit: pageSize, lang, item, q }, controller.signal)
+      .then(data => { if (!controller.signal.aborted) putDomainPage(nextKey, data) })
+      .catch(() => { /* Best-effort prefetch. */ })
+    return () => controller.abort()
+  }, [catalogId, layoutReady, activeDomain, waiting, recordData, page, totalPages, pageSize, lang, item, q])
+
+  const loadingWall = !cachedPage && recordsResult.loading
+
+  return <div className="paged-index-page">
     <QueryState result={cachedDomains ? { loading: false, retry: domainsResult.retry } : domainsResult}
       empty={!cachedDomains && domainsResult.data?.domains.length === 0 ? t('noDomains') : undefined}>
       {domains.length > 0 && <nav className="mini-dom-bar" aria-label={t('domains')}>
@@ -127,13 +164,15 @@ function DomainBrowser({ requestedDomain }: { requestedDomain?: string }) {
           {domainName(t, activeDomain)}
           {recordData ? ` · ${t('entries', { count: recordData.total.toLocaleString() })}` : ''}
         </span>
-        {recordData && lastPage(recordData) > 1 && <Pager data={recordData} compact onPage={changePage} />}
+        {recordData && totalPages > 1 && <Pager data={recordData} compact onPage={changePage} />}
       </div>
 
-      <QueryState result={{ ...recordsResult, loading: recordsResult.loading && !recordData }}
-        empty={waiting && !recordData ? t('searching') : undefined}>
-        {recordData && <>
-          {recordData.records.length > 0 ? <div className={`tile-wall${recordsResult.loading ? ' is-loading' : ''}`}>
+      <div className="tile-wall-stage" ref={stageRef}>
+        <QueryState result={{ ...recordsResult, loading: loadingWall && !recordData }}
+          empty={waiting && !recordData ? t('searching') : undefined}>
+          {recordData && (recordData.records.length > 0 ? <div
+            className={`tile-wall paged-wall${loadingWall ? ' is-loading' : ''}`}
+            style={{ '--tile-cols': cols } as CSSProperties}>
             {recordData.records.map(record => (
               <Link to={domainPath(activeDomain, record.id)} key={record.id} className="block-tile" title={record.plainName}>
                 <span className="tile-pedestal">
@@ -142,12 +181,16 @@ function DomainBrowser({ requestedDomain }: { requestedDomain?: string }) {
                 <span className="tile-title"><McText text={record.name} /></span>
               </Link>
             ))}
-          </div> : <p className="panel-message">{t('noRecords')}</p>}
-          {lastPage(recordData) > 1 && <Pager data={recordData} onPage={changePage} />}
-        </>}
-      </QueryState>
+          </div> : <p className="panel-message">{t('noRecords')}</p>)}
+        </QueryState>
+      </div>
+
+      {recordData && recordData.records.length > 0 && <footer className="paged-index-foot">
+        <span>{t('wheelPageHint')}</span>
+        {totalPages > 1 && <Pager data={recordData} compact onPage={changePage} />}
+      </footer>}
     </>}
-  </>
+  </div>
 }
 
 export function DomainIndex() {
@@ -168,7 +211,10 @@ export function DomainRecord({ domain, id }: { domain: string; id: string }) {
     <BreadcrumbBar backTo={domainPath(domain)} backLabel={domainName(t, domain)}
       crumbs={[{ label: t('domains'), to: '/domains' }, { label: domainName(t, domain), to: domainPath(domain) },
         { label: record?.plainName ?? id }]} />
-    <PanelTitle section={domainName(t, domain)}><McText text={record?.name ?? id} /></PanelTitle>
+    <PanelTitle section={domainName(t, domain)}>
+      {record?.iconAtlas != null && <ItemSprite icon={record} catalogId={catalogId} size={32} />}
+      <McText text={record?.name ?? id} />
+    </PanelTitle>
     <QueryState result={result}>{record && <>
       <div className="item-lore">{record.tooltip?.map((line, i) => <div key={i}><McText text={line} /></div>)}</div>
       {View && <View record={record} key={`${catalogId}:${domain}:${id}`} />}

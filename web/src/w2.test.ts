@@ -26,7 +26,7 @@ import { PropertyList } from './recipes/parts'
 import { withQuery } from './routes'
 import * as state from './state'
 import { CatalogProvider, parseImportedBookmarks, toItemSummary } from './state'
-import { CategoryIndex, CategoryView, filterCategories, formatCompactCount, groupCategoriesByAdapter } from './views/CategoryView'
+import { CategoryIndex, CategoryView, computeTileGridCapacity, filterCategories, formatCompactCount, groupCategoriesByAdapter } from './views/CategoryView'
 import { DomainIndex, DomainList, sortDomainCounts } from './views/DomainsView'
 import { ItemDetail, sortItemFacets, sortItemRecipes } from './views/ItemDetail'
 import { isUuidGroupKey, OreGroupIndex, oreQuickPrefixes } from './views/OreGroupView'
@@ -328,12 +328,18 @@ describe('recipe workbench views', () => {
     expect(grouped.map(s => s.id)).toEqual(['gt5u', 'vanilla'])
     expect(grouped[0].items.map(c => c.id)).toEqual(['a', 'b'])
 
+    expect(computeTileGridCapacity(920, 560)).toEqual({ cols: 8, rows: 5, pageSize: 40 })
+    expect(computeTileGridCapacity(810, 640)).toEqual({ cols: 7, rows: 6, pageSize: 42 })
+    expect(computeTileGridCapacity(420, 0)).toEqual({ cols: 4, rows: 5, pageSize: 20 })
+
     const view = renderWorkbench(createElement(CategoryIndex), 'zh_CN', '/categories')
     expect(view).toContain('placeholder="筛选配方分类…"')
     expect(view).toContain('<option>generic_nei</option><option>gt5u</option><option>vanilla_crafting</option>')
     expect(view).toContain('共 3 个，匹配 2 个')
-    expect(view).toContain('class="sec-head"')
+    expect(view).toContain('class="cat-group-bar"')
+    expect(view).toContain('class="tile-wall paged-wall"')
     expect(view).toContain('class="block-tile"')
+    expect(view).toContain('class="paged-index-foot"')
     expect(view).toContain('51.5k')
     expect(view).toContain('9.7k')
     expect(view).not.toContain('Empty')
@@ -394,7 +400,8 @@ describe('recipe workbench views', () => {
     expect(indexView).toContain('class="mini-dom-bar"')
     expect(indexView).toContain('class="mini-dom-tile selected"')
     expect(indexView).toContain('1.3k')
-    expect(indexView).toContain('class="tile-wall"')
+    expect(indexView).toContain('class="tile-wall paged-wall"')
+    expect(indexView).toContain('class="paged-index-foot"')
     expect(indexView).toContain('Electric Blast Furnace')
     expect(indexView).toContain('background-color:#ff5500')
     expect(indexView).toContain('Fallback Entry')

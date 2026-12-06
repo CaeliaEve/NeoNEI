@@ -20,6 +20,9 @@ type MaterialFlags = Pick<THREE.Material, 'opacity' | 'transparent' | 'depthWrit
 type Bucket = {
   key: string; name: string; item?: ItemSummary; voxels: Voxel[]; shown: Voxel[]
   meshes: BlockMesh[]
+  fallbackLines?: THREE.LineSegments[]
+  fallbackSprites?: THREE.Sprite[]
+  fallbackTint?: string
 }
 type Preview = { update: (display: Display) => void; setAnimations: (on: boolean) => void; reset: () => void; dispose: () => void }
 type AnimatedQuad = {
@@ -227,7 +230,9 @@ function makePreview(host: HTMLDivElement, layout: StructureLayout, entities: En
     reset()
 
     const cube = new THREE.BoxGeometry(1, 1, 1)
-    cleanups.push(() => cube.dispose())
+    const fallbackBox = new THREE.BoxGeometry(0.92, 0.92, 0.92)
+    const fallbackEdges = new THREE.EdgesGeometry(fallbackBox)
+    cleanups.push(() => { cube.dispose(); fallbackBox.dispose(); fallbackEdges.dispose() })
     const buckets: Bucket[] = []
     const byMesh = new Map<THREE.Object3D, Bucket>()
     const baseline = new Map<BlockMesh, MaterialFlags>()
@@ -320,10 +325,35 @@ function makePreview(host: HTMLDivElement, layout: StructureLayout, entities: En
         continue
       }
 
-      const material = new THREE.MeshLambertMaterial({ color: fallbackColor(ref) })
-      addMesh(bucket, cube, material)
+      const tint = fallbackColor(ref)
+      bucket.fallbackTint = tint
+      const material = new THREE.MeshLambertMaterial({
+        color: tint, transparent: true, opacity: 0.14, depthWrite: false,
+      })
+      addMesh(bucket, fallbackBox, material, 1)
+      const lineMaterial = new THREE.LineBasicMaterial({ color: tint, transparent: true, opacity: 0.65 })
+      cleanups.push(() => lineMaterial.dispose())
+      bucket.fallbackLines = voxels.map(voxel => {
+        const wire = new THREE.LineSegments(fallbackEdges, lineMaterial)
+        wire.position.set(voxel.x, voxel.y, voxel.z)
+        wire.renderOrder = 1
+        scene.add(wire)
+        return wire
+      })
       if (item?.iconAtlas == null || item.iconX == null || item.iconY == null || item.iconX < 0 || item.iconY < 0) continue
       const { iconAtlas, iconX, iconY } = item
+      const spriteMaterial = new THREE.SpriteMaterial({
+        color: 0xffffff, transparent: true, opacity: 0, alphaTest: 0.08, depthWrite: false,
+      })
+      cleanups.push(() => spriteMaterial.dispose())
+      bucket.fallbackSprites = voxels.map(voxel => {
+        const sprite = new THREE.Sprite(spriteMaterial)
+        sprite.position.set(voxel.x, voxel.y, voxel.z)
+        sprite.scale.set(0.84, 0.84, 1)
+        sprite.renderOrder = 2
+        scene.add(sprite)
+        return sprite
+      })
       void getAtlasImage(iconAtlas).then(image => {
         const tile = STRUCTURE_TILE_SIDE
         if (!image || disposed || iconX + tile > image.naturalWidth || iconY + tile > image.naturalHeight) return
@@ -332,17 +362,20 @@ function makePreview(host: HTMLDivElement, layout: StructureLayout, entities: En
         const crop = face.getContext('2d')
         if (!crop) return
         crop.imageSmoothingEnabled = false
-        crop.fillStyle = fallbackColor(ref)
-        crop.fillRect(0, 0, tile, tile)
+        crop.clearRect(0, 0, tile, tile)
         crop.drawImage(image, iconX, iconY, tile, tile, 0, 0, tile, tile)
         const texture = new THREE.CanvasTexture(face)
         cleanups.push(() => texture.dispose())
         texture.magFilter = texture.minFilter = THREE.NearestFilter
         texture.generateMipmaps = false
         texture.colorSpace = THREE.SRGBColorSpace
-        material.color.set('#ffffff')
-        setMap(material, texture)
-      }).catch(() => { /* An unusable tile leaves the deterministic color in place. */ })
+        spriteMaterial.map = texture
+        const selected = lastDisplay?.selected === bucket.key
+        const dimmed = !!lastDisplay?.selected && !!lastDisplay.focusDim && !selected
+        spriteMaterial.opacity = dimmed ? 0.2 : 1
+        spriteMaterial.needsUpdate = true
+        renderSoon()
+      }).catch(() => { /* An unusable tile leaves the translucent wireframe box in place. */ })
     }
 
     const controller = layout.controllerPos && new THREE.LineSegments(
@@ -392,6 +425,29 @@ function makePreview(host: HTMLDivElement, layout: StructureLayout, entities: En
           material.emissive.set(selected ? '#ebad40' : '#000000')
           material.emissiveIntensity = 0.65
           material.wireframe = display.wireframe
+        }
+        if (bucket.fallbackLines) {
+          const lineMat = bucket.fallbackLines[0]?.material as THREE.LineBasicMaterial | undefined
+          if (lineMat) {
+            lineMat.color.set(selected ? '#ffdf78' : (bucket.fallbackTint ?? '#b8a8d0'))
+            lineMat.opacity = dimmed ? 0.14 : (selected ? 0.95 : 0.65)
+          }
+          if (sliced) {
+            bucket.fallbackLines.forEach((wire, idx) => {
+              wire.visible = isLayerVisible(bucket.voxels[idx].y, display.mode, display.layer)
+            })
+          }
+        }
+        if (bucket.fallbackSprites) {
+          const spriteMat = bucket.fallbackSprites[0]?.material
+          if (spriteMat && spriteMat.map) {
+            spriteMat.opacity = dimmed ? 0.2 : 1
+          }
+          if (sliced) {
+            bucket.fallbackSprites.forEach((sprite, idx) => {
+              sprite.visible = isLayerVisible(bucket.voxels[idx].y, display.mode, display.layer)
+            })
+          }
         }
       }
       lastDisplay = display

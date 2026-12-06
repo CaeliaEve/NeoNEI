@@ -117,6 +117,7 @@ func TestDomainRecordIcons(t *testing.T) {
  ('gt_materials','Steel','Steel','steel','{"color":"#808080","forms":{"ingot":"gregtech:gt.metaitem.01@11305"}}'),
  ('gt_underground_fluids','Europa','Europa','europa','{"fluids":[{"fluid":"fluid:ic2distilledwater"}]}'),
  ('tc4_aspects','aqua','Aqua','aqua','{"color":"#3CD4FC"}'),
+ ('tc4_aspects','ignis','Ignis','ignis','{"color":"#FF5A01","iconAtlas":7,"iconX":128,"iconY":64}'),
  ('tc4_research','FALLBACK','Fallback','fallback','{}')`)
 	exec(`INSERT INTO domain_item_links (domain, record_id, item_id) VALUES
  ('structures','1000','i_link'),
@@ -156,5 +157,19 @@ func TestDomainRecordIcons(t *testing.T) {
 	}
 	if len(page.Records) != 1 || page.Records[0].IconAtlas == nil || *page.Records[0].IconAtlas != 2 || *page.Records[0].IconX != 64 {
 		t.Errorf("ListDomain structures missing exact controller icon: %+v", page.Records)
+	}
+	aspects, err := s.ListDomain("tc4_aspects", "", "", "en_US", 1, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(aspects.Records) != 2 || aspects.Records[1].IconAtlas == nil || *aspects.Records[1].IconAtlas != 7 || *aspects.Records[1].IconX != 128 {
+		t.Errorf("ListDomain tc4_aspects should resolve compiled iconAtlas: %+v", aspects.Records)
+	}
+	ignisRec, err := s.GetDomainRecord("tc4_aspects", "ignis", "en_US")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ignisRec.IconAtlas == nil || *ignisRec.IconAtlas != 7 || ignisRec.Color != "#FF5A01" {
+		t.Errorf("GetDomainRecord tc4_aspects missing compiled icon: %+v", ignisRec)
 	}
 }

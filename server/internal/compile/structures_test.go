@@ -222,3 +222,33 @@ func TestCompileMilestoneDDomains(t *testing.T) {
 		}
 	}
 }
+
+func TestCompileAspectIcons(t *testing.T) {
+	opts := fixture(t)
+	const aspectKey = "b_abcdef0123456789"
+	iconImg := image.NewNRGBA(image.Rect(0, 0, 2, 2))
+	iconImg.SetNRGBA(0, 0, color.NRGBA{R: 60, G: 212, B: 252, A: 255})
+	writeIconTar(t, filepath.Join(opts.DumpDir, "block_textures.tar"), tarIcon{aspectKey, iconImg})
+	writeLines(t, opts.DumpDir, "domains/tc4_aspects.jsonl.gz",
+		dump.DomainRecord{Domain: "tc4_aspects", ID: "aqua", Name: "Aqua", Data: json.RawMessage(`{"tag":"aqua","color":"#3CD4FC","iconKey":"` + aspectKey + `"}`)},
+		dump.DomainRecord{Domain: "tc4_aspects", ID: "ignis", Name: "Ignis", Data: json.RawMessage(`{"tag":"ignis","color":"#FF5A01"}`)},
+	)
+	must(compile.Compile(opts))(t)
+	c := must(store.OpenCatalog(opts.OutDir))(t)
+	defer c.Close()
+
+	page := must(c.ListDomain("tc4_aspects", "", "", "en_US", 1, 10))(t)
+	if len(page.Records) != 2 {
+		t.Fatalf("got %d aspect records", len(page.Records))
+	}
+	if page.Records[0].ID != "aqua" || page.Records[0].IconAtlas == nil {
+		t.Errorf("aqua missing compiled aspect icon: %+v", page.Records[0])
+	}
+	if page.Records[1].ID != "ignis" || page.Records[1].IconAtlas != nil || page.Records[1].Color != "#FF5A01" {
+		t.Errorf("ignis should retain color fallback: %+v", page.Records[1])
+	}
+	detail := must(c.GetDomainRecord("tc4_aspects", "aqua", "en_US"))(t)
+	if detail.IconAtlas == nil || detail.Color != "#3CD4FC" {
+		t.Errorf("aqua detail missing compiled aspect icon: %+v", detail)
+	}
+}

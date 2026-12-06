@@ -563,23 +563,35 @@ func scanDomain(row scanner) (DomainSummary, error) {
 	return d, err
 }
 
-func extractDomainVisual(domain string, payload []byte) (ref, kind, color string) {
+func extractDomainVisual(domain string, payload []byte) (ref, kind, color string, direct Icon) {
 	if len(payload) == 0 {
-		return "", "", ""
+		return "", "", "", Icon{}
 	}
 	var m map[string]any
 	if err := json.Unmarshal(payload, &m); err != nil {
-		return "", "", ""
+		return "", "", "", Icon{}
 	}
 	str := func(v any) string {
 		s, _ := v.(string)
 		return strings.TrimSpace(s)
+	}
+	intPtr := func(v any) *int {
+		f, ok := v.(float64)
+		if !ok {
+			return nil
+		}
+		n := int(f)
+		return &n
 	}
 	for _, ck := range []string{"primaryColorHex", "color"} {
 		if c := str(m[ck]); len(c) == 7 && c[0] == '#' {
 			color = c
 			break
 		}
+	}
+	if a, x, y := intPtr(m["iconAtlas"]), intPtr(m["iconX"]), intPtr(m["iconY"]); a != nil && x != nil && y != nil {
+		direct = Icon{IconAtlas: a, IconX: x, IconY: y}
+		return "", "", color, direct
 	}
 	firstItemFromList := func(v any, field string) string {
 		arr, ok := v.([]any)
@@ -666,7 +678,7 @@ func extractDomainVisual(domain string, payload []byte) (ref, kind, color string
 	if strings.HasPrefix(ref, "f_") || strings.HasPrefix(ref, "fluid:") {
 		kind = "fluid"
 	}
-	return ref, kind, color
+	return ref, kind, color, Icon{}
 }
 
 func refKind(ref string) string {
@@ -847,8 +859,12 @@ func (s *Store) hydrateDomainIcons(records []DomainSummary, payloads [][]byte) e
 	recRef := make([]string, len(records))
 	for i := range records {
 		if i < len(payloads) {
-			ref, kind, color := extractDomainVisual(records[i].Domain, payloads[i])
+			ref, kind, color, direct := extractDomainVisual(records[i].Domain, payloads[i])
 			records[i].Color = color
+			if direct.IconAtlas != nil {
+				records[i].Icon = direct
+				continue
+			}
 			if ref != "" {
 				recRef[i] = ref
 				refs[ref] = kind
@@ -965,6 +981,13 @@ func (s *Store) GetDomainRecord(domain, id, lang string) (*DomainDetail, error) 
 		return nil, notFound(err)
 	}
 	v.Data = data
+	if v.Domain == "tc4_aspects" {
+		_, _, color, direct := extractDomainVisual(v.Domain, data)
+		v.Color = color
+		if direct.IconAtlas != nil {
+			v.Icon = direct
+		}
+	}
 	v.LinkedItems, err = collect(s.db, `SELECT item_id FROM domain_item_links WHERE domain=? AND record_id=? ORDER BY item_id`, scanString, domain, id)
 	if err != nil {
 		return nil, err

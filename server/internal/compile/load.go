@@ -376,6 +376,12 @@ func (c *loader) domain(v dump.DomainRecord) error {
 		if err != nil {
 			return fmt.Errorf("structure %q models: %w", v.ID, err)
 		}
+	} else if v.Domain == "tc4_aspects" {
+		var err error
+		data, err = c.resolveDomainIcon(data)
+		if err != nil {
+			return fmt.Errorf("domain %s/%q icon: %w", v.Domain, v.ID, err)
+		}
 	}
 	search := v.SearchText
 	for _, text := range []string{v.Name, v.SearchText} {
@@ -448,6 +454,34 @@ func (c *loader) resolveStructureModels(data json.RawMessage) (json.RawMessage, 
 		return nil, err
 	}
 	fields["models"] = raw
+	return json.Marshal(fields)
+}
+
+func (c *loader) resolveDomainIcon(data json.RawMessage) (json.RawMessage, error) {
+	if raw := bytes.TrimSpace(data); len(raw) == 0 || raw[0] != '{' {
+		return data, nil
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return nil, err
+	}
+	rawKey, ok := fields["iconKey"]
+	if !ok {
+		return data, nil
+	}
+	var key string
+	if err := json.Unmarshal(rawKey, &key); err != nil {
+		return nil, err
+	}
+	delete(fields, "iconKey")
+	if p, ok := c.icons[key]; ok {
+		fields["iconAtlas"] = fmt.Appendf(nil, "%d", p.atlas)
+		fields["iconX"] = fmt.Appendf(nil, "%d", p.x)
+		fields["iconY"] = fmt.Appendf(nil, "%d", p.y)
+		if anim := c.iconAnim(key); anim != nil {
+			fields["iconAnim"], _ = json.Marshal(anim)
+		}
+	}
 	return json.Marshal(fields)
 }
 
