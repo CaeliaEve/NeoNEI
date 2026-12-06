@@ -91,9 +91,20 @@ func TestP1HTTP(t *testing.T) {
 		got := getJSON[struct {
 			Domains []store.DomainCount `json:"domains"`
 		}](t, f, "/api/v1/domains")
-		want := []store.DomainCount{{Domain: "genetics_species", Count: 2}, {Domain: "gt_materials", Count: 2}}
-		if !slices.Equal(got.Domains, want) {
-			t.Fatalf("domains: %+v, want %+v", got.Domains, want)
+		want := []struct {
+			domain string
+			count  int
+		}{{"genetics_species", 2}, {"gt_materials", 2}}
+		if len(got.Domains) != len(want) {
+			t.Fatalf("domains: %+v", got.Domains)
+		}
+		for i, w := range want {
+			if got.Domains[i].Domain != w.domain || got.Domains[i].Count != w.count {
+				t.Fatalf("domains[%d]: %+v, want %+v", i, got.Domains[i], w)
+			}
+		}
+		if got.Domains[1].IconAtlas == nil {
+			t.Fatalf("gt_materials missing representative icon: %+v", got.Domains[1])
 		}
 	})
 	t.Run("recipe summary distinct in each direction", func(t *testing.T) {

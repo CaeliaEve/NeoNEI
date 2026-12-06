@@ -26,8 +26,10 @@ import { PropertyList } from './recipes/parts'
 import { withQuery } from './routes'
 import * as state from './state'
 import { CatalogProvider, parseImportedBookmarks, toItemSummary } from './state'
-import { CategoryIndex, CategoryView, filterCategories } from './views/CategoryView'
+import { CategoryIndex, CategoryView, filterCategories, formatCompactCount, groupCategoriesByAdapter } from './views/CategoryView'
+import { DomainIndex, DomainList, sortDomainCounts } from './views/DomainsView'
 import { ItemDetail, sortItemFacets, sortItemRecipes } from './views/ItemDetail'
+import { isUuidGroupKey, OreGroupIndex, oreQuickPrefixes } from './views/OreGroupView'
 import { defaultPlanOptions, emptyPlanChoices, fitsVoltage, hasPositiveYield, makePlanRequest, setRecipeOverride, toggleBaseItem } from './views/planner'
 
 const summary = (id: string, key: string, name: string, kind: ItemSummary['kind'] = 'item'): ItemSummary => ({
@@ -305,12 +307,100 @@ describe('recipe workbench views', () => {
     expect(filterCategories(data, '', 'vanilla_crafting')).toEqual([furnace])
   })
 
-  test('shows the localized category search, available adapters, and matched count', () => {
-    fixtureResources({ categories: { categories: [category(), category({ id: 'firebox', adapter: 'vanilla_crafting' })] } })
+  test('shows the localized category search, available adapters, matched count, and square tile wall', () => {
+    fixtureResources({
+      categories: {
+        categories: [
+          category({ id: 'gt-hot', recipeCount: 51502, iconAtlas: 0, iconX: 0, iconY: 0 }),
+          category({ id: 'firebox', name: 'Furnace', plainName: 'Furnace', adapter: 'vanilla_crafting', recipeCount: 9676 }),
+          category({ id: 'empty-cat', name: 'Empty', plainName: 'Empty', adapter: 'generic_nei', recipeCount: 0 }),
+        ],
+      },
+    })
+    expect(formatCompactCount(51502)).toBe('51.5k')
+    expect(formatCompactCount(1000)).toBe('1k')
+    expect(formatCompactCount(42)).toBe('42')
+    const grouped = groupCategoriesByAdapter([
+      category({ id: 'b', adapter: 'gt5u', recipeCount: 10, order: 1 }),
+      category({ id: 'a', adapter: 'gt5u', recipeCount: 100, order: 2 }),
+      category({ id: 'v', adapter: 'vanilla_crafting', recipeCount: 5, order: 0 }),
+    ])
+    expect(grouped.map(s => s.id)).toEqual(['gt5u', 'vanilla'])
+    expect(grouped[0].items.map(c => c.id)).toEqual(['a', 'b'])
+
     const view = renderWorkbench(createElement(CategoryIndex), 'zh_CN', '/categories')
     expect(view).toContain('placeholder="筛选配方分类…"')
-    expect(view).toContain('<option>gt5u</option><option>vanilla_crafting</option>')
-    expect(view).toContain('共 2 个，匹配 2 个')
+    expect(view).toContain('<option>generic_nei</option><option>gt5u</option><option>vanilla_crafting</option>')
+    expect(view).toContain('共 3 个，匹配 2 个')
+    expect(view).toContain('class="sec-head"')
+    expect(view).toContain('class="block-tile"')
+    expect(view).toContain('51.5k')
+    expect(view).toContain('9.7k')
+    expect(view).not.toContain('Empty')
+  })
+
+  test('renders Ore Dictionary and NEI Groups as M1 master-detail split panes without raw UUID noise', () => {
+    const steel = summary('i_steel', 'fixture:steel@0', 'Steel Ingot')
+    const uuid = '2480f54e-8f27-3a04-a0b6-cf6a6af4c4cf'
+    expect(isUuidGroupKey(uuid)).toBe(true)
+    expect(isUuidGroupKey('stained-glass')).toBe(false)
+    expect(oreQuickPrefixes).toContain('ingot')
+
+    fixtureResources({
+      ores: { page: 1, limit: 50, total: 2, ores: [{ ore: 'ingotSteel', count: 6 }, { ore: 'dustCoal', count: 3 }] },
+      'ores-preview': { page: 1, limit: 60, total: 1, ore: 'ingotSteel', items: [steel] },
+      groups: {
+        page: 1, limit: 50, total: 1,
+        groups: [{ key: uuid, memberCount: 16, representative: steel }],
+      },
+      'groups-preview': {
+        page: 1, limit: 60, total: 1, group: { key: uuid, memberCount: 16, representative: steel }, items: [steel],
+      },
+    })
+
+    const oresView = renderWorkbench(createElement(OreGroupIndex, { mode: 'ores' }), 'zh_CN', '/ores')
+    expect(oresView).toContain('class="m1-split"')
+    expect(oresView).toContain('ingotSteel')
+    expect(oresView).toContain('物品栏筛选 #ingotSteel')
+    expect(oresView).toContain('href="/item/i_steel?direction=produce&amp;lang=zh_CN"')
+
+    const groupsView = renderWorkbench(createElement(OreGroupIndex, { mode: 'groups' }), 'zh_CN', '/groups')
+    expect(groupsView).toContain('class="m1-split"')
+    expect(groupsView).toContain('Steel Ingot')
+    expect(groupsView).not.toContain(`>${uuid}<`)
+  })
+
+  test('renders Domain Index directly with top mini-dom-bar, square block tiles, and visual fallbacks', () => {
+    const sorted = sortDomainCounts([
+      { domain: 'mobs_drops', count: 402, iconAtlas: null, iconX: null, iconY: null },
+      { domain: 'structures', count: 349, iconAtlas: 0, iconX: 0, iconY: 0 },
+      { domain: 'gt_materials', count: 1317, iconAtlas: 0, iconX: 64, iconY: 0 },
+    ])
+    expect(sorted.map(d => d.domain)).toEqual(['structures', 'gt_materials', 'mobs_drops'])
+
+    fixtureResources({
+      domains: { domains: sorted },
+      domain: {
+        domain: 'structures', page: 1, limit: 60, total: 3,
+        records: [
+          { domain: 'structures', id: 'ebf', name: 'Electric Blast Furnace', plainName: 'Electric Blast Furnace', locale: 'zh_CN', iconAtlas: 0, iconX: 64, iconY: 64 },
+          { domain: 'structures', id: 'tinted', name: 'Tinted Material', plainName: 'Tinted Material', locale: 'zh_CN', iconAtlas: null, iconX: null, iconY: null, color: '#ff5500' },
+          { domain: 'structures', id: 'fallback', name: 'Fallback Entry', plainName: 'Fallback Entry', locale: 'zh_CN', iconAtlas: null, iconX: null, iconY: null },
+        ],
+      },
+    })
+
+    const indexView = renderWorkbench(createElement(DomainIndex), 'zh_CN', '/domains')
+    expect(indexView).toContain('class="mini-dom-bar"')
+    expect(indexView).toContain('class="mini-dom-tile selected"')
+    expect(indexView).toContain('1.3k')
+    expect(indexView).toContain('class="tile-wall"')
+    expect(indexView).toContain('Electric Blast Furnace')
+    expect(indexView).toContain('background-color:#ff5500')
+    expect(indexView).toContain('Fallback Entry')
+
+    const explicitView = renderWorkbench(createElement(DomainList, { domain: 'gt_materials' }), 'zh_CN', '/domains/gt_materials')
+    expect(explicitView).toContain('class="mini-dom-tile selected" aria-current="page" title="格雷科技材料 · 1,317" href="/domains/gt_materials?lang=zh_CN"')
   })
 
   const item: Item = {
@@ -739,6 +829,7 @@ describe('small ores and Tinkers materials', () => {
   const entities = { i_ore: ore, i_dust: dust, i_gem: gem }
   const record = (domain: string, data: DomainDetail['data']): DomainDetail => ({
     domain, id: 'Tin', name: 'Tin', plainName: 'Tin', locale: 'en_US', tooltip: null, searchText: '', data, linkedItems: [], entities,
+    iconAtlas: null, iconX: null, iconY: null,
   })
 
   test('renders small ore generation facts, per-dimension heights, and item and material links', () => {

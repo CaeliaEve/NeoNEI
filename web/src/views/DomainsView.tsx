@@ -1,14 +1,17 @@
-import type { ComponentType } from 'react'
+import { useEffect, type ComponentType } from 'react'
 import { api } from '../api/client'
+import type { DomainCount, DomainSummary } from '../api/types'
+import { ItemSprite } from '../components/ItemSprite'
 import { McText } from '../components/McText'
-import { BreadcrumbBar, Link, Pager, PanelTitle, QueryState } from '../components/Ui'
+import { BreadcrumbBar, lastPage, Link, Pager, PanelTitle, QueryState } from '../components/Ui'
 import { GtCircuits, GtMaterials, GtOreVeins, GtSmallOres, GtUndergroundFluids } from '../domains/GtDomains'
 import { Crops, GeneticsMutations, GeneticsSpecies, MobDrops, TcAspects, TcResearch, TConstructMaterials } from '../domains/MagicBioDomains'
 import { StructureView } from '../domains/StructureView'
 import { RefList, type DomainProps } from '../domains/parts'
-import { domainName, type domainKeys } from '../i18n'
+import { domainName, shortDomainName, type domainKeys } from '../i18n'
 import { domainPath, pageNumber } from '../routes'
-import { useCatalog, useDebounced, useResource, useText } from '../state'
+import { readStorage, useCatalog, useDebounced, useResource, useText, writeStorage } from '../state'
+import { formatCompactCount } from './CategoryView'
 
 const views = {
   gt_materials: GtMaterials, gt_circuits: GtCircuits, gt_oreveins: GtOreVeins, gt_small_ores: GtSmallOres, gt_underground_fluids: GtUndergroundFluids,
@@ -16,53 +19,126 @@ const views = {
   cropsnh_crops: Crops, mobs_drops: MobDrops, structures: StructureView,
 } satisfies Record<(typeof domainKeys)[number], ComponentType<DomainProps>>
 
-export function DomainIndex() {
-  const { catalogId } = useCatalog()
-  const t = useText()
-  const result = useResource(['domains'], api.domains, catalogId)
-  return <>
-    <PanelTitle section={t('domainCatalog')}>{t('domains')}</PanelTitle>
-    <QueryState result={result} empty={result.data?.domains.length === 0 ? t('noDomains') : undefined}>
-      <div className="entry-list">{result.data?.domains.map(({ domain, count }) => (
-        <Link to={domainPath(domain)} key={domain} className="entry">
-          <span className="entry-name">{domainName(t, domain)}</span><span className="entry-count">{count.toLocaleString()}</span>
-        </Link>
-      ))}</div>
-    </QueryState>
-  </>
+const domainOrder = [
+  'structures', 'gt_materials', 'gt_oreveins', 'gt_small_ores', 'gt_underground_fluids', 'gt_circuits',
+  'tc4_research', 'tc4_aspects', 'tconstruct_materials', 'genetics_species', 'genetics_mutations', 'cropsnh_crops', 'mobs_drops',
+] as const
+
+export function sortDomainCounts(list: DomainCount[]): DomainCount[] {
+  return [...list].sort((a, b) => {
+    const ia = domainOrder.indexOf(a.domain as (typeof domainOrder)[number])
+    const ib = domainOrder.indexOf(b.domain as (typeof domainOrder)[number])
+    if (ia !== -1 || ib !== -1) return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib)
+    return a.domain.localeCompare(b.domain)
+  })
 }
 
-export function DomainList({ domain }: { domain: string }) {
+function DomainVisual({ icon, color, fallbackIcon, catalogId, size }: {
+  icon: Pick<DomainSummary, 'iconAtlas' | 'iconX' | 'iconY' | 'iconAnim' | 'hasEffect'>
+  color?: string
+  fallbackIcon?: Pick<DomainCount, 'iconAtlas' | 'iconX' | 'iconY' | 'iconAnim' | 'hasEffect'>
+  catalogId: string
+  size: number
+}) {
+  if (icon.iconAtlas != null) return <ItemSprite icon={icon} catalogId={catalogId} size={size} />
+  if (color && /^#[\da-f]{6}$/i.test(color)) {
+    return <span className="tile-color-swatch" style={{ backgroundColor: color, width: size - 4, height: size - 4 }} aria-hidden="true" />
+  }
+  if (fallbackIcon?.iconAtlas != null) return <ItemSprite icon={fallbackIcon} catalogId={catalogId} size={size} />
+  return <span className="tile-fallback-glyph" aria-hidden="true">◈</span>
+}
+
+function DomainBrowser({ requestedDomain }: { requestedDomain?: string }) {
   const { catalogId, lang, query, updateQuery } = useCatalog()
   const t = useText()
+  const domainsResult = useResource(['domains'], api.domains, catalogId)
+  const domains = sortDomainCounts(domainsResult.data?.domains ?? [])
+
+  const storedDomain = readStorage<string>('lastDomain', 'structures')
+  const activeDomain = requestedDomain
+    || (domains.some(d => d.domain === storedDomain) ? storedDomain
+      : domains.some(d => d.domain === 'structures') ? 'structures' : domains[0]?.domain ?? '')
+  const activeDomainInfo = domains.find(d => d.domain === activeDomain)
+
+  useEffect(() => {
+    if (activeDomain) writeStorage('lastDomain', activeDomain)
+  }, [activeDomain])
+
   const page = pageNumber(query.get('page'))
   const item = query.get('item') ?? ''
   const raw = query.get('q') ?? ''
   const q = useDebounced(raw.trim())
   const waiting = q !== raw.trim()
-  const result = useResource(waiting ? null : ['domain', domain, q, item, page, lang],
-    signal => api.domain(domain, { page, lang, item, q }, signal), catalogId)
-  const filter = useResource(item ? ['item', item, lang] : null, signal => api.item(item, lang, signal), catalogId)
+  const recordsResult = useResource(
+    activeDomain && !waiting ? ['domain', activeDomain, q, item, page, lang] : null,
+    signal => api.domain(activeDomain, { page, limit: 60, lang, item, q }, signal),
+    catalogId,
+  )
+  const linkedFilter = useResource(item ? ['item', item, lang] : null, signal => api.item(item, lang, signal), catalogId)
+  const recordData = recordsResult.data
+  const changePage = (next: number) => updateQuery({ page: next === 1 ? null : next })
+
   return <>
-    <BreadcrumbBar backTo="/domains" backLabel={t('domains')}
-      crumbs={[{ label: t('domains'), to: '/domains' }, { label: domainName(t, domain) }]}
-      right={result.data && t('entries', { count: result.data.total.toLocaleString() })} />
-    <PanelTitle section={t('domainRecords')}>{domainName(t, domain)}</PanelTitle>
-    <label className="index-search">{t('filterRecords')}<input type="search" value={raw}
-      onChange={event => updateQuery({ q: event.target.value, page: null }, true)} /></label>
-    {item && <div className="item-actions"><span>{t('linkedFilter', { item: filter.data?.plainName ?? item })}</span>
-      <button className="nei-button mini" onClick={() => updateQuery({ item: null, page: null })}>{t('clearFilter')}</button>
-    </div>}
-    <QueryState result={result} empty={waiting ? t('searching') : undefined}>
-      <div className="entry-list">{result.data?.records.map(record => (
-        <Link to={domainPath(domain, record.id)} key={record.id} className="entry">
-          <span className="entry-name"><McText text={record.name} /></span>
-        </Link>
-      ))}</div>
-      {result.data?.records.length === 0 && <p className="panel-message">{t('noRecords')}</p>}
-      <Pager data={result.data} onPage={next => updateQuery({ page: next === 1 ? null : next })} />
+    <QueryState result={domainsResult} empty={domainsResult.data?.domains.length === 0 ? t('noDomains') : undefined}>
+      {domains.length > 0 && <nav className="mini-dom-bar" aria-label={t('domains')}>
+        {domains.map(entry => {
+          const active = entry.domain === activeDomain
+          const full = domainName(t, entry.domain)
+          return (
+            <Link to={domainPath(entry.domain)} key={entry.domain}
+              className={`mini-dom-tile${active ? ' selected' : ''}`}
+              aria-current={active ? 'page' : undefined}
+              title={`${full} · ${entry.count.toLocaleString()}`}>
+              <DomainVisual icon={entry} color={entry.color} catalogId={catalogId} size={22} />
+              <span className="m-lbl">{shortDomainName(t, entry.domain)}</span>
+              <span className="m-cnt">{formatCompactCount(entry.count)}</span>
+            </Link>
+          )
+        })}
+      </nav>}
     </QueryState>
+
+    {activeDomain && <>
+      <div className="idx-bar">
+        <input type="search" className="idx-search-input" aria-label={t('filterRecords')}
+          placeholder={t('filterDomainRecords', { domain: domainName(t, activeDomain) })}
+          value={raw} onChange={event => updateQuery({ q: event.target.value, page: null }, true)} />
+        {item && <button type="button" className="nei-button mini"
+          onClick={() => updateQuery({ item: null, page: null })}>
+          {t('linkedFilter', { item: linkedFilter.data?.plainName ?? item })} ×
+        </button>}
+        <span className="idx-count" role="status">
+          {domainName(t, activeDomain)}
+          {recordData ? ` · ${t('entries', { count: recordData.total.toLocaleString() })}` : ''}
+        </span>
+        {recordData && lastPage(recordData) > 1 && <Pager data={recordData} compact onPage={changePage} />}
+      </div>
+
+      <QueryState result={recordsResult} empty={waiting ? t('searching') : undefined}>
+        {recordData && <>
+          {recordData.records.length > 0 ? <div className="tile-wall">
+            {recordData.records.map(record => (
+              <Link to={domainPath(activeDomain, record.id)} key={record.id} className="block-tile" title={record.plainName}>
+                <span className="tile-pedestal">
+                  <DomainVisual icon={record} color={record.color} fallbackIcon={activeDomainInfo} catalogId={catalogId} size={32} />
+                </span>
+                <span className="tile-title"><McText text={record.name} /></span>
+              </Link>
+            ))}
+          </div> : <p className="panel-message">{t('noRecords')}</p>}
+          {lastPage(recordData) > 1 && <Pager data={recordData} onPage={changePage} />}
+        </>}
+      </QueryState>
+    </>}
   </>
+}
+
+export function DomainIndex() {
+  return <DomainBrowser />
+}
+
+export function DomainList({ domain }: { domain: string }) {
+  return <DomainBrowser requestedDomain={domain} />
 }
 
 export function DomainRecord({ domain, id }: { domain: string; id: string }) {

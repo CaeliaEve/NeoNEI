@@ -384,14 +384,69 @@ func (s *Store) CategoryRecipes(id, lang string, filters RecipeFilters, page, li
 type DomainCount struct {
 	Domain string `json:"domain"`
 	Count  int    `json:"count"`
+	Icon
+	Color string `json:"color,omitempty"`
+}
+
+var domainIconHints = map[string][]string{
+	"structures":            {"1000", "1001", "1131", "1172"},
+	"gt_materials":          {"Gold", "Diamond", "Copper", "Steel"},
+	"gt_oreveins":           {"ore.mix.iron", "ore.mix.copper", "ore.mix.gold", "ore.mix.diamond"},
+	"gt_small_ores":         {"ore.small.iron", "ore.small.copper", "ore.small.tin"},
+	"gt_underground_fluids": {"Europa", "TCetiE", "aCentauriBb", "0"},
+	"tc4_aspects":           {"aqua", "ignis", "praecantatio", "aer"},
 }
 
 func (s *Store) ListDomains() ([]DomainCount, error) {
-	return collect(s.db, `SELECT domain,count(*) FROM domain_records GROUP BY domain ORDER BY domain`,
+	domains, err := collect(s.db, `SELECT domain,count(*) FROM domain_records GROUP BY domain ORDER BY domain`,
 		func(row scanner) (v DomainCount, err error) {
 			err = row.Scan(&v.Domain, &v.Count)
 			return
 		})
+	if err != nil || len(domains) == 0 {
+		return domains, err
+	}
+	reps := make([]DomainSummary, 0, len(domains))
+	payloads := make([][]byte, 0, len(domains))
+	idxByDomain := make(map[string]int, len(domains))
+	for _, dc := range domains {
+		var recID string
+		var payload []byte
+		var found bool
+		for _, hint := range domainIconHints[dc.Domain] {
+			if err := s.db.QueryRow(`SELECT id, payload_json FROM domain_records WHERE domain=? AND id=?`, dc.Domain, hint).Scan(&recID, &payload); err == nil {
+				found = true
+				break
+			}
+		}
+		if !found {
+			if err := s.db.QueryRow(`SELECT d.id, d.payload_json FROM domain_records d
+ WHERE d.domain=? AND EXISTS (SELECT 1 FROM domain_item_links dl WHERE dl.domain=d.domain AND dl.record_id=d.id)
+ ORDER BY d.name, d.id LIMIT 1`, dc.Domain).Scan(&recID, &payload); err == nil {
+				found = true
+			}
+		}
+		if !found {
+			if err := s.db.QueryRow(`SELECT id, payload_json FROM domain_records WHERE domain=? ORDER BY name, id LIMIT 1`, dc.Domain).Scan(&recID, &payload); err == nil {
+				found = true
+			}
+		}
+		if found {
+			idxByDomain[dc.Domain] = len(reps)
+			reps = append(reps, DomainSummary{Domain: dc.Domain, ID: recID})
+			payloads = append(payloads, payload)
+		}
+	}
+	if err := s.hydrateDomainIcons(reps, payloads, ""); err != nil {
+		return nil, err
+	}
+	for i := range domains {
+		if idx, ok := idxByDomain[domains[i].Domain]; ok {
+			domains[i].Icon = reps[idx].Icon
+			domains[i].Color = reps[idx].Color
+		}
+	}
+	return domains, nil
 }
 
 func recipeRefs(refs map[string]string, r RecipeSummary) {
@@ -428,6 +483,8 @@ type DomainSummary struct {
 	Locale     string   `json:"locale"`
 	Tooltip    []string `json:"tooltip"`
 	SearchText string   `json:"searchText"`
+	Icon
+	Color string `json:"color,omitempty"`
 }
 type DomainPage struct {
 	Records []DomainSummary `json:"records"`
@@ -458,6 +515,206 @@ func scanDomain(row scanner) (DomainSummary, error) {
 	return d, err
 }
 
+func extractDomainVisual(domain string, payload []byte) (ref, kind, color string) {
+	if len(payload) == 0 {
+		return "", "", ""
+	}
+	var m map[string]any
+	if err := json.Unmarshal(payload, &m); err != nil {
+		return "", "", ""
+	}
+	str := func(v any) string {
+		s, _ := v.(string)
+		return strings.TrimSpace(s)
+	}
+	for _, ck := range []string{"primaryColorHex", "color"} {
+		if c := str(m[ck]); len(c) == 7 && c[0] == '#' {
+			color = c
+			break
+		}
+	}
+	firstItemFromList := func(v any, field string) string {
+		arr, ok := v.([]any)
+		if !ok {
+			return ""
+		}
+		for _, entry := range arr {
+			if s := str(entry); s != "" {
+				return s
+			}
+			if obj, ok := entry.(map[string]any); ok {
+				if s := str(obj[field]); s != "" {
+					return s
+				}
+			}
+		}
+		return ""
+	}
+	kind = "item"
+	switch domain {
+	case "structures":
+		ref = str(m["controller"])
+	case "gt_materials":
+		if forms, ok := m["forms"].(map[string]any); ok {
+			for _, formKey := range []string{"ingot", "gem", "dust", "plate", "fluid", "cell", "ore"} {
+				if v := str(forms[formKey]); v != "" {
+					ref = v
+					if formKey == "fluid" || strings.HasPrefix(v, "fluid:") {
+						kind = "fluid"
+					}
+					break
+				}
+			}
+			if ref == "" {
+				keys := make([]string, 0, len(forms))
+				for k := range forms {
+					keys = append(keys, k)
+				}
+				slices.Sort(keys)
+				for _, k := range keys {
+					if v := str(forms[k]); v != "" {
+						ref = v
+						if k == "fluid" || strings.HasPrefix(v, "fluid:") {
+							kind = "fluid"
+						}
+						break
+					}
+				}
+			}
+		}
+	case "gt_oreveins":
+		if primary, ok := m["primary"].(map[string]any); ok {
+			ref = str(primary["item"])
+		}
+	case "gt_small_ores":
+		if mat, ok := m["material"].(map[string]any); ok {
+			for _, k := range []string{"ore", "dust", "gem"} {
+				if v := str(mat[k]); v != "" {
+					ref = v
+					break
+				}
+			}
+		}
+	case "gt_underground_fluids":
+		if f := firstItemFromList(m["fluids"], "fluid"); f != "" {
+			ref = f
+			kind = "fluid"
+		}
+	case "cropsnh_crops":
+		if ref = str(m["seed"]); ref == "" {
+			ref = firstItemFromList(m["drops"], "item")
+		}
+	case "tconstruct_materials":
+		ref = firstItemFromList(m["items"], "item")
+	case "mobs_drops":
+		if ref = firstItemFromList(m["alwaysDrops"], "item"); ref == "" {
+			ref = firstItemFromList(m["drops"], "item")
+		}
+	case "gt_circuits":
+		if ref = firstItemFromList(m["steps"], "item"); ref == "" {
+			ref = firstItemFromList(m["items"], "item")
+		}
+	}
+	if strings.HasPrefix(ref, "f_") || strings.HasPrefix(ref, "fluid:") {
+		kind = "fluid"
+	}
+	return ref, kind, color
+}
+
+func (s *Store) hydrateDomainIcons(records []DomainSummary, payloads [][]byte, lang string) error {
+	if len(records) == 0 {
+		return nil
+	}
+	refs := make(map[string]string, len(records))
+	recRef := make([]string, len(records))
+	for i := range records {
+		if i < len(payloads) {
+			ref, kind, color := extractDomainVisual(records[i].Domain, payloads[i])
+			records[i].Color = color
+			if ref != "" {
+				recRef[i] = ref
+				refs[ref] = kind
+			}
+		}
+	}
+	if len(refs) > 0 {
+		entities, err := s.Hydrate(refs, lang)
+		if err != nil {
+			return err
+		}
+		for i, ref := range recRef {
+			if ref == "" {
+				continue
+			}
+			if ent, ok := entities[ref]; ok && ent.IconAtlas != nil {
+				records[i].Icon = ent.Icon
+			}
+		}
+	}
+	missing := make([]int, 0)
+	for i := range records {
+		if records[i].IconAtlas == nil && !(records[i].Domain == "tc4_aspects" && records[i].Color != "") {
+			missing = append(missing, i)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	type pair struct {
+		Domain string `json:"domain"`
+		ID     string `json:"id"`
+	}
+	pairs := make([]pair, len(missing))
+	for j, idx := range missing {
+		pairs[j] = pair{Domain: records[idx].Domain, ID: records[idx].ID}
+	}
+	rawPairs, err := json.Marshal(pairs)
+	if err != nil {
+		return err
+	}
+	rows, err := s.db.Query(`WITH want AS (
+  SELECT json_extract(value, '$.domain') AS domain, json_extract(value, '$.id') AS id FROM json_each(?)
+ )
+ SELECT dl.domain, dl.record_id, e.icon_atlas, e.icon_x, e.icon_y, e.icon_anim_json, e.has_effect
+ FROM want w
+ JOIN domain_item_links dl ON dl.domain=w.domain AND dl.record_id=w.id
+ JOIN (
+  SELECT id, icon_atlas, icon_x, icon_y, icon_anim_json, has_effect FROM items WHERE icon_atlas IS NOT NULL
+  UNION ALL
+  SELECT id, icon_atlas, icon_x, icon_y, icon_anim_json, 0 FROM fluids WHERE icon_atlas IS NOT NULL
+ ) e ON e.id=dl.item_id
+ ORDER BY dl.domain, dl.record_id, dl.item_id`, string(rawPairs))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	byKey := make(map[pair]Icon, len(missing))
+	for rows.Next() {
+		var p pair
+		var ic Icon
+		var anim []byte
+		if err := rows.Scan(&p.Domain, &p.ID, &ic.IconAtlas, &ic.IconX, &ic.IconY, &anim, &ic.HasEffect); err != nil {
+			return err
+		}
+		if _, exists := byKey[p]; exists {
+			continue
+		}
+		if err := ic.decodeAnim(anim); err != nil {
+			return err
+		}
+		byKey[p] = ic
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, idx := range missing {
+		if ic, ok := byKey[pair{Domain: records[idx].Domain, ID: records[idx].ID}]; ok {
+			records[idx].Icon = ic
+		}
+	}
+	return nil
+}
+
 func (s *Store) ListDomain(domain, q, itemID, lang string, page, limit int) (*DomainPage, error) {
 	where := ` WHERE 1=1`
 	var args []any
@@ -480,11 +737,30 @@ func (s *Store) ListDomain(domain, q, itemID, lang string, page, limit int) (*Do
 		return nil, err
 	}
 	const order = ` ORDER BY d.name, d.domain, d.id`
-	var err error
-	p.Records, err = collect(s.db, `SELECT `+domainColumns+` FROM (SELECT d.*`+from+where+order+
-		` LIMIT :limit OFFSET :offset) d`+localeJoin(`'domain'`, domainID)+order, scanDomain,
+	type recWithPayload struct {
+		rec     DomainSummary
+		payload []byte
+	}
+	rows, err := collect(s.db, `SELECT `+domainColumns+`, d.payload_json FROM (SELECT d.*`+from+where+order+
+		` LIMIT :limit OFFSET :offset) d`+localeJoin(`'domain'`, domainID)+order,
+		func(row scanner) (v recWithPayload, err error) {
+			err = v.rec.scan(row, &v.payload)
+			return
+		},
 		append(append(args, pagination(page, limit)...), s.localeArgs(lang)...)...)
-	return p, err
+	if err != nil {
+		return nil, err
+	}
+	p.Records = make([]DomainSummary, len(rows))
+	payloads := make([][]byte, len(rows))
+	for i, r := range rows {
+		p.Records[i] = r.rec
+		payloads[i] = r.payload
+	}
+	if err := s.hydrateDomainIcons(p.Records, payloads, lang); err != nil {
+		return nil, err
+	}
+	return p, nil
 }
 
 func (s *Store) GetDomainRecord(domain, id, lang string) (*DomainDetail, error) {

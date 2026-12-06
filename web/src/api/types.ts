@@ -103,8 +103,12 @@ export interface RecipeSummary {
 export type RecipeDetail = Omit<RecipeSummary, 'category'> & { category: CategorySummary; entities: Entities }
 export interface OreSummary { ore: string; count: number }
 export interface GroupSummary { key: string; order: number; memberCount: number; representative: ItemSummary | null }
-export interface DomainCount { domain: string; count: number }
-export interface DomainSummary {
+export interface DomainCount extends Icon {
+  domain: string
+  count: number
+  color?: string
+}
+export interface DomainSummary extends Icon {
   domain: string
   id: string
   name: string
@@ -112,6 +116,7 @@ export interface DomainSummary {
   locale: string
   tooltip: string[] | null
   searchText: string
+  color?: string
 }
 export interface DomainDetail extends DomainSummary { data: JsonValue; linkedItems: string[]; entities: Entities }
 export interface Paging { page: number; limit: number; total: number }

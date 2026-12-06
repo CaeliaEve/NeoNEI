@@ -243,9 +243,20 @@ func TestP1CatalogQueries(t *testing.T) {
 	steel, plate := entityID("i_", steelKey), entityID("i_", plateKey)
 	t.Run("domain counts deduplicate and sort", func(t *testing.T) {
 		got := must(c.ListDomains())(t)
-		want := []store.DomainCount{{Domain: "genetics_species", Count: 2}, {Domain: "gt_circuits", Count: 1}, {Domain: "gt_materials", Count: 1}}
-		if !slices.Equal(got, want) {
+		want := []struct {
+			domain string
+			count  int
+		}{{"genetics_species", 2}, {"gt_circuits", 1}, {"gt_materials", 1}}
+		if len(got) != len(want) {
 			t.Fatalf("counts: %+v", got)
+		}
+		for i, w := range want {
+			if got[i].Domain != w.domain || got[i].Count != w.count {
+				t.Fatalf("counts[%d]: %+v, want %+v", i, got[i], w)
+			}
+		}
+		if got[2].IconAtlas == nil {
+			t.Fatalf("gt_materials missing representative icon: %+v", got[2])
 		}
 	})
 	t.Run("domain pinyin from name and search text", func(t *testing.T) {

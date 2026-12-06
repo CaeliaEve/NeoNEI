@@ -1,12 +1,13 @@
 import { useId, useState } from 'react'
 import { api } from '../api/client'
 import type { CategorySummary } from '../api/types'
-import { McText } from '../components/McText'
 import { ItemSprite } from '../components/ItemSprite'
+import { McText } from '../components/McText'
 import {
-  BreadcrumbBar, CatalystBanner, CategoryLabel, countActiveRecipeFilters, lastPage, Link, Pager, PanelTitle, QueryState,
+  BreadcrumbBar, CatalystBanner, countActiveRecipeFilters, lastPage, Link, Pager, PanelTitle, QueryState,
   RecipeFilterButton, RecipeToolbar, useRecipeFilters,
 } from '../components/Ui'
+import type { TextKey } from '../i18n'
 import { RecipeCard } from '../recipes/RecipeCard'
 import { categoryPath, pageNumber } from '../routes'
 import { useCatalog, useResource, useText } from '../state'
@@ -17,32 +18,109 @@ export function filterCategories(categories: CategorySummary[], input: string, a
     && (!term || [category.name, category.plainName, category.id, category.handler].some(value => value.toLowerCase().includes(term))))
 }
 
+export function formatCompactCount(count: number): string {
+  if (count >= 1000) return `${(count / 1000).toFixed(1).replace(/\.0$/, '')}k`
+  return String(count)
+}
+
+const adapterSectionSpecs: { id: string; label: TextKey; adapters?: readonly string[] }[] = [
+  { id: 'gt5u', label: 'catGroupGt5u', adapters: ['gt5u'] },
+  { id: 'vanilla', label: 'catGroupVanilla', adapters: ['vanilla_crafting'] },
+  { id: 'ae2', label: 'catGroupAe2', adapters: ['ae2'] },
+  { id: 'tc4', label: 'catGroupTc4', adapters: ['tc4'] },
+  { id: 'forestry', label: 'catGroupForestry', adapters: ['forestry', 'gendustry', 'binnie'] },
+  { id: 'tconstruct', label: 'catGroupTinkers', adapters: ['tconstruct'] },
+  { id: 'magic', label: 'catGroupMagic', adapters: ['botania', 'bloodmagic', 'witchery'] },
+  { id: 'other', label: 'catGroupOther' },
+]
+
+export function groupCategoriesByAdapter(categories: CategorySummary[], sortHot = true) {
+  const buckets = new Map<string, CategorySummary[]>()
+  for (const spec of adapterSectionSpecs) buckets.set(spec.id, [])
+  for (const category of categories) {
+    const spec = adapterSectionSpecs.find(entry => entry.adapters?.includes(category.adapter))
+    buckets.get(spec?.id ?? 'other')!.push(category)
+  }
+  return adapterSectionSpecs.flatMap(spec => {
+    const items = buckets.get(spec.id) ?? []
+    if (!items.length) return []
+    const ordered = sortHot
+      ? [...items].sort((a, b) => b.recipeCount - a.recipeCount || a.order - b.order)
+      : items
+    const totalRecipes = ordered.reduce((sum, entry) => sum + entry.recipeCount, 0)
+    return [{ id: spec.id, label: spec.label, items: ordered, totalRecipes }]
+  })
+}
+
 export function CategoryIndex() {
   const { catalogId, lang } = useCatalog()
   const t = useText()
   const result = useResource(['categories', lang], signal => api.categories(lang, signal), catalogId)
   const [input, setInput] = useState('')
   const [adapter, setAdapter] = useState('')
+  const [hideEmpty, setHideEmpty] = useState(true)
+  const [sortHot, setSortHot] = useState(true)
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
   const categories = result.data?.categories ?? []
   const adapters = [...new Set(categories.map(category => category.adapter))].filter(Boolean).sort()
-  const matched = filterCategories(categories, input, adapter)
+  const baseMatched = filterCategories(categories, input, adapter)
+  const matched = hideEmpty ? baseMatched.filter(category => category.recipeCount > 0) : baseMatched
+  const sections = groupCategoriesByAdapter(matched, sortHot)
+
   return <>
-    <PanelTitle section={t('neiIndex')}>{t('categories')}</PanelTitle>
-    <div className="category-index-controls">
-      <input type="search" aria-label={t('filterCategories')} placeholder={t('filterCategories')}
+    <div className="idx-bar">
+      <input type="search" className="idx-search-input" aria-label={t('filterCategories')} placeholder={t('filterCategories')}
         value={input} onChange={event => setInput(event.target.value)} />
       <select aria-label={t('adapter')} value={adapter} onChange={event => setAdapter(event.target.value)}>
         <option value="">{t('allAdapters')}</option>
         {adapters.map(id => <option key={id}>{id}</option>)}
       </select>
-      {result.data && <span className="count-line" role="status">{t('matchedCategories', {
+      <button type="button" className={`nei-button mini${sortHot ? ' selected' : ''}`} aria-pressed={sortHot}
+        onClick={() => setSortHot(hot => !hot)}>
+        {t(sortHot ? 'sortByRecipes' : 'sortDefault')}
+      </button>
+      <button type="button" className={`nei-button mini${hideEmpty ? ' selected' : ''}`} aria-pressed={hideEmpty}
+        onClick={() => setHideEmpty(value => !value)}>
+        {t('hideEmptyCategories')}
+      </button>
+      {result.data && <span className="idx-count" role="status">{t('matchedCategories', {
         count: matched.length.toLocaleString(), total: categories.length.toLocaleString(),
       })}</span>}
     </div>
     <QueryState result={result} empty={result.data?.categories.length === 0 ? t('noCategories') : undefined}>
-      <div className="entry-list">{matched.map(category => (
-        <Link to={categoryPath(category.id)} key={category.id} className="entry"><CategoryLabel category={category} /></Link>
-      ))}</div>
+      <div className="tile-sections">
+        {sections.map(section => {
+          const isCollapsed = !!collapsed[section.id]
+          const leadIcon = section.items.find(item => item.iconAtlas != null) ?? section.items[0]
+          return (
+            <section className="tile-section" key={section.id}>
+              <button type="button" className="sec-head" aria-expanded={!isCollapsed}
+                onClick={() => setCollapsed(prev => ({ ...prev, [section.id]: !prev[section.id] }))}>
+                <span aria-hidden="true">{isCollapsed ? '▸' : '▾'}</span>
+                {leadIcon && <ItemSprite icon={leadIcon} catalogId={catalogId} size={16} category />}
+                <span>{t(section.label)}</span>
+                <span className="sec-meta">{t('sectionStats', {
+                  cats: section.items.length.toLocaleString(),
+                  recipes: section.totalRecipes.toLocaleString(),
+                })}</span>
+              </button>
+              {!isCollapsed && <div className="tile-wall">
+                {section.items.map(category => (
+                  <Link to={categoryPath(category.id)} key={category.id}
+                    className={`block-tile${category.recipeCount === 0 ? ' zero-tile' : ''}`}
+                    title={`${category.plainName} (${category.adapter}) · ${category.recipeCount.toLocaleString()}`}>
+                    <span className="tile-badge">{formatCompactCount(category.recipeCount)}</span>
+                    <span className="tile-pedestal">
+                      <ItemSprite icon={category} catalogId={catalogId} size={32} category />
+                    </span>
+                    <span className="tile-title"><McText text={category.name} /></span>
+                  </Link>
+                ))}
+              </div>}
+            </section>
+          )
+        })}
+      </div>
       {result.data && matched.length === 0 && <p className="panel-message">{t('noMatches')}</p>}
     </QueryState>
   </>

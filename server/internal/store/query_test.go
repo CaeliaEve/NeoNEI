@@ -90,3 +90,58 @@ func TestHydrateItemFallbacks(t *testing.T) {
 		}
 	}
 }
+
+func TestDomainRecordIcons(t *testing.T) {
+	db, err := CreateDB(filepath.Join(t.TempDir(), "catalog.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s := &Store{db: db, defaultLocale: "en_US"}
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO items (id, item_key, registry, meta, mod_id, nei_order, stack_limit, durability, hidden, icon_atlas, icon_x, icon_y)
+ VALUES ('i_ctrl','gregtech:gt.blockmachines@1000','gregtech:gt.blockmachines',1000,'gregtech',1,64,0,0,2,64,128),
+        ('i_ingot','gregtech:gt.metaitem.01@11305','gregtech:gt.metaitem.01',11305,'gregtech',2,64,0,0,1,0,64),
+        ('i_link','minecraft:diamond@0','minecraft:diamond',0,'minecraft',3,64,0,0,0,128,0)`)
+	exec(`INSERT INTO domain_records (domain, id, name, search_text, payload_json) VALUES
+ ('structures','1000','EBF','ebf','{"controller":"gregtech:gt.blockmachines@1000"}'),
+ ('gt_materials','Steel','Steel','steel','{"color":"#808080","forms":{"ingot":"gregtech:gt.metaitem.01@11305"}}'),
+ ('tc4_research','FALLBACK','Fallback','fallback','{}')`)
+	exec(`INSERT INTO domain_item_links (domain, record_id, item_id) VALUES
+ ('structures','1000','i_link'),
+ ('tc4_research','FALLBACK','i_link')`)
+
+	domains, err := s.ListDomains()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(domains) != 3 {
+		t.Fatalf("got %d domains, want 3", len(domains))
+	}
+	byDomain := make(map[string]DomainCount, len(domains))
+	for _, d := range domains {
+		byDomain[d.Domain] = d
+	}
+	if got := byDomain["structures"]; got.IconAtlas == nil || *got.IconAtlas != 2 || *got.IconX != 64 {
+		t.Errorf("structures should prefer controller icon: %+v", got)
+	}
+	if got := byDomain["gt_materials"]; got.IconAtlas == nil || *got.IconAtlas != 1 || got.Color != "#808080" {
+		t.Errorf("gt_materials should resolve ingot icon and color: %+v", got)
+	}
+	if got := byDomain["tc4_research"]; got.IconAtlas == nil || *got.IconAtlas != 0 || *got.IconX != 128 {
+		t.Errorf("tc4_research should fall back to linked item icon: %+v", got)
+	}
+
+	page, err := s.ListDomain("structures", "", "", "en_US", 1, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Records) != 1 || page.Records[0].IconAtlas == nil || *page.Records[0].IconAtlas != 2 {
+		t.Errorf("ListDomain structures missing controller icon: %+v", page.Records)
+	}
+}

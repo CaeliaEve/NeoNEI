@@ -67,6 +67,31 @@ const messages = {
   jumpPageHint: ['Click to jump to page', '点击输入页码直达'],
   filterCategories: ['Filter recipe categories…', '筛选配方分类…'],
   matchedCategories: ['{count} of {total} categories', '共 {total} 个，匹配 {count} 个'],
+  hideEmptyCategories: ['Hide empty (0)', '隐藏空分类 (0)'],
+  sortByRecipes: ['↓ Most recipes', '↓ 按配方数'],
+  sortDefault: ['⇅ Default order', '⇅ 默认顺序'],
+  sectionStats: ['{cats} cats · {recipes} recipes', '{cats} 类 · {recipes} 配方'],
+  catGroupGt5u: ['GregTech 5U', 'GregTech 5U（格雷机器）'],
+  catGroupVanilla: ['Vanilla & Crafting', '原版与基础合成'],
+  catGroupAe2: ['Applied Energistics 2', 'Applied Energistics 2 (AE2)'],
+  catGroupTc4: ['Thaumcraft 4', '神秘时代 4 (Thaumcraft)'],
+  catGroupForestry: ['Forestry & Genetics', '林业与遗传学'],
+  catGroupTinkers: ["Tinkers' Construct", '匠魂工艺'],
+  catGroupMagic: ['Botania / Blood Magic / Witchery', '植物魔法 / 血魔法 / 巫术'],
+  catGroupOther: ['Other & Mod Handlers', '其他模组分类'],
+  filterInBrowser: ['Browser: {token}', '物品栏筛选 {token}'],
+  openStandalone: ['Full page ↗', '独立页 ↗'],
+  selectOreHint: ['Select an ore tag to inspect its equivalent items.', '选择左侧矿词以查看所有等价物品。'],
+  selectGroupHint: ['Select a group to inspect its members.', '选择左侧分组以查看成员物品。'],
+  hoverSlotHint: ['Hover for tooltip · Click recipes · Right-click uses · A bookmark', '悬停看详情 · 左键配方 · 右键用途 · A 收藏'],
+  filterDomainRecords: ['Filter in {domain}…', '在「{domain}」中筛选…'],
+  short_structures: ['Structures', '多方块'], short_gt_materials: ['Materials', '材料'],
+  short_gt_oreveins: ['Ore Veins', '矿脉'], short_gt_small_ores: ['Small Ores', '小矿'],
+  short_gt_underground_fluids: ['Fluids', '流体'], short_gt_circuits: ['Circuits', '电路'],
+  short_tc4_research: ['Research', '研究'], short_tc4_aspects: ['Aspects', '要素'],
+  short_tconstruct_materials: ['Tinkers', '匠魂'], short_genetics_species: ['Species', '物种'],
+  short_genetics_mutations: ['Mutations', '突变'], short_cropsnh_crops: ['Crops', '作物'],
+  short_mobs_drops: ['Mob Drops', '掉落'],
   expandCatalysts: ['Show {count} more catalysts', '展开其余 {count} 个催化剂'],
   collapseCatalysts: ['Collapse catalysts', '收起催化剂'],
   entries: ['{count} entries', '共 {count} 条'], neiIndex: ['NEI Index', 'NEI 索引'],
@@ -228,4 +253,9 @@ export function t(lang: string, key: TextKey, values?: Record<string, string | n
 
 export function domainName(text: Translate, domain: string) {
   return domainKeys.includes(domain as (typeof domainKeys)[number]) ? text(domain as (typeof domainKeys)[number]) : domain
+}
+
+export function shortDomainName(text: Translate, domain: string) {
+  return domainKeys.includes(domain as (typeof domainKeys)[number])
+    ? text(`short_${domain}` as TextKey) : domain
 }
