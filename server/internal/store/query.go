@@ -410,6 +410,34 @@ func (s *Store) EntityKinds(ids []string) (map[string]string, error) {
 	return result, rows.Err()
 }
 
+// EntityIDsByKeys maps raw item_key / fluid_key values to their catalog entity IDs.
+func (s *Store) EntityIDsByKeys(keys []string) (map[string]string, error) {
+	if len(keys) == 0 {
+		return map[string]string{}, nil
+	}
+	raw, err := json.Marshal(keys)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(`WITH want AS (SELECT value AS k FROM json_each(?))
+ SELECT i.item_key, i.id FROM want JOIN items i ON i.item_key=want.k
+ UNION ALL
+ SELECT f.fluid_key, f.id FROM want JOIN fluids f ON f.fluid_key=want.k`, string(raw))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := make(map[string]string, len(keys))
+	for rows.Next() {
+		var key, id string
+		if err := rows.Scan(&key, &id); err != nil {
+			return nil, err
+		}
+		result[key] = id
+	}
+	return result, rows.Err()
+}
+
 type scanner interface{ Scan(...any) error }
 
 func collect[T any](db *sql.DB, query string, scan func(scanner) (T, error), args ...any) ([]T, error) {

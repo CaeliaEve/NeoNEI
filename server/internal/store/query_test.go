@@ -1,10 +1,41 @@
 package store
 
 import (
+	"maps"
 	"path/filepath"
 	"slices"
 	"testing"
 )
+
+func TestEntityIDsByKeys(t *testing.T) {
+	db, err := CreateDB(filepath.Join(t.TempDir(), "catalog.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s := &Store{db: db, defaultLocale: "en_US"}
+	const steelKey, fluidKey = "gregtech:gt.metaitem.01@11305", "fluid:water"
+	if _, err := db.Exec(`INSERT INTO items (id, item_key, registry, meta, mod_id, nei_order, stack_limit, durability, hidden)
+ VALUES ('i_steel', ?, 'gregtech:gt.metaitem.01', 11305, 'gregtech', 1, 64, 0, 0)`, steelKey); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO fluids (id, fluid_key, registry, mod_id, temperature, is_gas, viscosity, luminosity, density)
+ VALUES ('f_water', ?, 'water', 'minecraft', 300, 0, 1000, 0, 1000)`, fluidKey); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := s.EntityIDsByKeys([]string{steelKey, fluidKey, "missing:key@0", steelKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{steelKey: "i_steel", fluidKey: "f_water"}
+	if !maps.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	if empty, err := s.EntityIDsByKeys(nil); err != nil || empty == nil || len(empty) != 0 {
+		t.Fatalf("empty input: %v (%v)", empty, err)
+	}
+}
 
 func TestHydrateItemFallbacks(t *testing.T) {
 	db, err := CreateDB(filepath.Join(t.TempDir(), "catalog.db"))

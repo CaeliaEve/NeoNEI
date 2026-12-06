@@ -10,11 +10,11 @@ import (
 	"github.com/CaeliaEve/NeoNEI/server/internal/store"
 )
 
-var tiers = []string{"ULV", "LV", "MV", "HV", "EV", "IV", "LuV", "ZPM", "UV", "UHV", "UEV", "UIV", "UMV", "UXV", "MAX"}
+// tiers preserves the legacy planner's name for the shared voltage table.
+var tiers = VoltageTiers
+
 var defaultAdapters = []string{"gt5u", "vanilla_crafting", "tc4", "forestry", "enderio", "botania", "tconstruct",
 	"avaritia", "bloodmagic", "railcraft", "buildcraft", "ae2", "witchery", "generic_nei"}
-
-func tierRank(tier string) int { return slices.Index(tiers, tier) }
 
 const recipeBatchSize = 16
 
